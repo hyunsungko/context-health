@@ -1,13 +1,13 @@
 ---
 name: context-health
-description: Check the health of the context Claude Code reads for a project - the project and global CLAUDE.md / AGENTS.md, rules, the project's auto memory, task files and hook settings - and recent sessions in that project. Finds broken links, @imports and paths, hooks that run missing scripts, duplicated, contradicting and unneeded rules, and overdue tasks; reviews how the user works with the agent; and writes one HTML report with item scores, findings, improvements and a prompt to paste into the agent. Windows only. If the program is not ready, it checks the PC and guides the user through installing Rust and building it. Use when the user asks to check context health, audit CLAUDE.md, rules or memory, find broken references, contradicting or stale rules, or get advice on how they use Claude Code.
+description: Check the context that coding agents read for a project - Claude Code, Codex, Gemini CLI and Antigravity instruction files (CLAUDE.md, AGENTS.md, GEMINI.md), rules, memory, settings and hooks - and the recent sessions of those tools. Finds broken links, imports and paths, hooks that run missing scripts, invalid settings, rule files a tool will skip, copies for different tools that differ, duplicated, contradicting and unneeded rules, and overdue tasks; reviews how the user works with the agents; writes one HTML report with scores, findings, improvements and a prompt to paste. Windows only; guides the user through building the program if it is missing. Use when the user asks to check context health, audit CLAUDE.md, AGENTS.md, GEMINI.md, rules or memory, or get advice on how they use their coding agents.
 ---
 
 # Context health check
 
-Claude Code reads CLAUDE.md, rules, memory and settings at the start of each session. Over time these files point to files that were moved or deleted, hooks call scripts that are gone, rules repeat or contradict each other, and notes stay after they stop being true. This skill finds these problems, looks at how the user worked with the agent in recent sessions, and makes one HTML report.
+Coding agents read instruction files, rules, memory and settings at the start of each session: Claude Code reads `CLAUDE.md`, Codex reads `AGENTS.md`, Gemini CLI reads `GEMINI.md`, and Antigravity reads `AGENTS.md`, `GEMINI.md` and `.agents/rules`. Over time these files point to files that were moved or deleted, hooks call scripts that are gone, rules repeat or contradict each other, copies kept for different tools drift apart, and notes stay after they stop being true. This skill finds these problems, looks at how the user worked with the agents in recent sessions, and makes one HTML report.
 
-The program `context-health` does the parts that can be counted (broken references, hooks, duplicates, overdue tasks, session numbers). You do the parts that need reading (contradicting, duplicated and unneeded rules, how the user works, what to improve). The program only reads files, except the one HTML report it writes.
+The program `context-health` does the parts that can be counted (broken references, hooks, settings, rule format, file size, copies that differ, duplicates, overdue tasks, session numbers). You do the parts that need reading (contradicting, duplicated and unneeded rules, how the user works, what to improve). The program only reads files, except the one HTML report it writes.
 
 It runs on Windows x64 only. On other systems, tell the user it is not supported and stop.
 
@@ -62,24 +62,27 @@ From the project folder, run:
 <program> prepare
 ```
 
-Add `--user` only when the user asks to include their user-level agents, commands and skills too. Without it, `prepare` already includes `~/.claude/CLAUDE.md`, `~/.claude/rules` and the user settings.
+By default the program checks every tool it finds: a tool counts when its folder is on this PC (`~/.claude`, `~/.codex`, `~/.gemini`) or its files are in the project. The first line of the output, `Tools:`, lists them. If the user asks for certain tools only, add `--tool` with a comma-separated list of `claude`, `codex`, `gemini`, `antigravity`. Only talk about the tools in that list; do not mention tools the user does not use.
 
-The output has three parts: the counted findings, "Files to read", and a digest of the recent sessions in this project.
+Add `--user` only when the user asks to include their user-level agents, commands and skills too. Without it, `prepare` already includes the global instruction files (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` and the Antigravity files under `~/.gemini/config`), global rules, settings and hooks.
 
-If it checked 0 rule files, 0 memory files and 0 task files and found no sessions, tell the user that this folder has no Claude Code files, and ask if they meant another folder.
+The output has four parts: the counted findings (with the tool in brackets when there is more than one), "Files to read", "Hooks" (each hook command by tool), and a digest of the recent sessions in this project for each tool.
+
+If it checked 0 rule files, 0 memory files and 0 task files and found no sessions, tell the user that this folder has no files of these tools, and ask if they meant another folder.
 
 ## 3. Analyze
 
-1. Read every file under "Files to read". Read the `start` files first; Claude Code reads them in every session.
+1. Read every file under "Files to read". Read the `start` files first; the tool reads them in every session.
 2. Find rule problems. Each one needs the file and line of every place involved.
-   - `contradiction`: two places tell the agent to do opposite things (for example the project says one language and the global file says another). Check across project, global and memory files.
+   - `contradiction`: two places tell the agent to do opposite things (for example the project says one language and the global file says another). Check across project, global and memory files, and across the files of different tools (for example `CLAUDE.md` against `AGENTS.md`).
    - `duplicate`: the same rule in two or more places, in meaning, not only in exact words.
-   - `unneeded`: a rule about something that no longer exists, a one-time note, a finished plan, or text that Claude Code does anyway. Use `"kind": "unnecessary"`.
+   - `unneeded`: a rule about something that no longer exists, a one-time note, a finished plan, or text that the tool does anyway. Use `"kind": "unnecessary"`.
    Report only what you can show from the text. Do not guess.
 3. For each counted finding, open the line and read the lines around it. Add a short note when it helps (for example, the cause, or that it is not a real problem).
-4. Read the session digest. Describe how the user works with the agent: how they give tasks, how often they correct, undo or interrupt, what they repeat in many sessions (a candidate for a rule), and what works well. Use counts from the digest; do not invent numbers.
-5. Write improvements, most important first, each with a priority `high`, `medium` or `low`.
-6. Write one prompt the user can paste into their agent in this project. It lists the fixes in order and asks the agent to show each change and wait for the user's OK. End it with a line, in the user's language, that asks the agent to run the context health check again.
+4. If the user uses more than one tool, compare the "Hooks" list: a guard or log hook set up for one tool but not the others is worth an improvement item. Event names differ by tool, so compare what the hooks do, not their names.
+5. Read the session digest. Each session shows its tool. Describe how the user works with the agents: how they give tasks, how often they correct, undo or interrupt, what they repeat in many sessions (a candidate for a rule), and what works well. Use counts from the digest; do not invent numbers.
+6. Write improvements, most important first, each with a priority `high`, `medium` or `low`.
+7. Write one prompt the user can paste into their agent in this project. It lists the fixes in order and asks the agent to show each change and wait for the user's OK. End it with a line, in the user's language, that asks the agent to run the context health check again.
 
 Write all text in the user's language. Use plain words and short sentences.
 
@@ -119,7 +122,7 @@ Write this JSON to `%TEMP%\context-health-analysis.json` with your file tools. A
 <program> report --analysis "$env:TEMP\context-health-analysis.json" --lang ko
 ```
 
-Use `--lang ko` when the user writes in Korean, otherwise `--lang en`. Add `--user` if you used it in step 2. The program prints the score and where it wrote the page (by default `~/.claude/context-health/<project>-<date>.html`). Open it for the user with `Start-Process "<path>"`.
+Use `--lang ko` when the user writes in Korean, otherwise `--lang en`. Add the same `--tool` and `--user` options you used in step 2. The program prints the score and where it wrote the page (by default `~/.context-health/<project>-<date>.html`). Open it for the user with `Start-Process "<path>"`.
 
 ## 6. Tell the user
 
@@ -136,8 +139,8 @@ For a quick check without the report, run `<program>` alone. It prints the count
 | item | what counts | points each (cap) |
 |---|---|---|
 | references | a markdown link, `@import` or path in backticks points to a missing file | link 1 (10), import 3 (15), path 1 (10) |
-| hooks and settings | a hook runs a missing script; a settings file is not valid JSON | 3 (15); 5 (15) |
-| duplicates | two files are the same or share 3+ long lines; duplicated rules you found | 1 (10); 1 (10) |
+| hooks, settings and format | a hook runs a missing script; a settings file is not valid JSON or TOML; an Antigravity rule file has no valid frontmatter; an instruction file is larger than the tool reads | 3 (15); 5 (15); 1 (5); 1 (5) |
+| duplicates and differing copies | two files are the same or share 3+ long lines; copies of the same instructions for different tools differ; duplicated rules you found | 1 (10) each |
 | overdue tasks | an open checkbox task with a due date before today | 0.5 (5) |
 | contradicting rules | found by you | 3 (15) |
 | unneeded rules | found by you | 1 (10) |

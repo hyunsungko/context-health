@@ -1,5 +1,5 @@
 use crate::checks::{display, Finding};
-use crate::scope::{read_text, Scope};
+use crate::scope::{labels, read_text, Scope};
 use crate::sessions::Stats;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,7 @@ pub struct Improvement {
 
 #[derive(Serialize)]
 pub struct StartFile {
+    pub tool: String,
     pub path: String,
     pub lines: usize,
     pub chars: usize,
@@ -69,13 +70,16 @@ impl Category {
     }
 }
 
-const KINDS: [(&str, &str, f64, f64); 9] = [
+const KINDS: [(&str, &str, f64, f64); 12] = [
     ("references", "import", 3.0, 15.0),
     ("references", "link", 1.0, 10.0),
     ("references", "path", 1.0, 10.0),
     ("hooks", "hook", 3.0, 15.0),
     ("hooks", "settings", 5.0, 15.0),
+    ("hooks", "format", 1.0, 5.0),
+    ("hooks", "size", 1.0, 5.0),
     ("duplicates", "duplicate", 1.0, 10.0),
+    ("duplicates", "drift", 1.0, 10.0),
     ("duplicates", "rule-duplicate", 1.0, 10.0),
     ("tasks", "overdue", 0.5, 5.0),
     ("contradictions", "rule-contradiction", 3.0, 15.0),
@@ -127,77 +131,34 @@ fn imports(text: &str) -> Vec<String> {
     out
 }
 
-fn has_paths_header(text: &str) -> bool {
-    let mut lines = text.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return false;
-    }
-    for l in lines {
-        if l.trim() == "---" {
-            return false;
-        }
-        if l.trim_start().starts_with("paths:") {
-            return true;
-        }
-    }
-    false
-}
-
-fn md_tree(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort();
-    for p in entries {
-        if p.is_dir() {
-            md_tree(&p, out);
-        } else if p.extension().map(|e| e.eq_ignore_ascii_case("md")).unwrap_or(false) {
-            out.push(p);
-        }
-    }
-}
-
 pub fn start_files(sc: &Scope) -> Vec<StartFile> {
-    let mut queue: Vec<(PathBuf, usize)> = Vec::new();
-    for p in [sc.claude.join("CLAUDE.md"), sc.root.join("CLAUDE.md"), sc.root.join(".claude").join("CLAUDE.md"), sc.root.join("CLAUDE.local.md")] {
-        queue.push((p, 0));
-    }
-    let mut rules = Vec::new();
-    md_tree(&sc.claude.join("rules"), &mut rules);
-    md_tree(&sc.root.join(".claude").join("rules"), &mut rules);
-    for p in rules {
-        queue.push((p, 0));
+    let mut queue: Vec<(PathBuf, String, bool, usize, usize)> = Vec::new();
+    for d in sc.docs.iter().filter(|d| d.start) {
+        let lines = if d.group == crate::scope::Group::Memory { 200 } else { usize::MAX };
+        queue.push((d.path.clone(), labels(&d.tools), d.imports, 0, lines));
     }
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut out = Vec::new();
     let mut i = 0;
     while i < queue.len() {
-        let (p, depth) = queue[i].clone();
+        let (p, tool, imp, depth, max) = queue[i].clone();
         i += 1;
         if !p.is_file() || seen.iter().any(|s| crate::scope::same(s, &p)) {
             continue;
         }
         seen.push(p.clone());
         let Ok(text) = read_text(&p) else { continue };
-        if has_paths_header(&text) {
-            continue;
-        }
-        out.push(StartFile { path: display(sc, &p), lines: text.lines().count(), chars: text.chars().count() });
-        if depth < 5 {
+        let head: Vec<&str> = text.lines().take(max).collect();
+        out.push(StartFile { tool: tool.clone(), path: display(sc, &p), lines: head.len(), chars: head.iter().map(|l| l.chars().count() + 1).sum::<usize>().saturating_sub(1) });
+        if imp && depth < 5 {
             let base = p.parent().map(Path::to_path_buf).unwrap_or_default();
-            for imp in imports(&text) {
-                let target = match imp.strip_prefix("~/") {
+            for target in imports(&text) {
+                let t = match target.strip_prefix("~/") {
                     Some(r) => sc.home.join(r),
-                    None => base.join(&imp),
+                    None => base.join(&target),
                 };
-                queue.push((target, depth + 1));
+                queue.push((t, tool.clone(), true, depth + 1, usize::MAX));
             }
-        }
-    }
-    if let Some(m) = &sc.memory_dir {
-        let p = m.join("MEMORY.md");
-        if let Ok(text) = read_text(&p) {
-            let head: Vec<&str> = text.lines().take(200).collect();
-            out.push(StartFile { path: display(sc, &p), lines: head.len(), chars: head.iter().map(|l| l.chars().count() + 1).sum() });
         }
     }
     out
@@ -287,10 +248,11 @@ pub struct Page<'a> {
     pub stats: Stats,
     pub analysis: &'a Analysis,
     pub analyzed: bool,
+    pub tools: Vec<String>,
     pub not_checked: Vec<&'a str>,
 }
 
-const LABELS: [(&str, &str, &str); 64] = [
+const LABELS: &[(&str, &str, &str)] = &[
     ("title", "Context health report", "Context health 보고서"),
     ("theme", "Switch light or dark", "화면 밝기 바꾸기"),
     ("score", "Health score", "점수"),
@@ -303,12 +265,12 @@ const LABELS: [(&str, &str, &str); 64] = [
     ("t_scores", "Scores", "항목별 점수"),
     ("t_refs", "Broken references", "깨진 참조"),
     ("t_rules", "Rules", "규칙"),
-    ("t_usage", "How you use the agent", "에이전트 쓰는 방식"),
+    ("t_usage", "How you use your agents", "에이전트 쓰는 방식"),
     ("t_improve", "What to improve", "개선할 점"),
     ("t_prompt", "Prompt to paste", "붙여넣을 프롬프트"),
     ("references", "References (links, @imports, paths)", "참조 (링크, @가져오기, 경로)"),
-    ("hooks", "Hooks and settings", "훅과 설정"),
-    ("duplicates", "Duplicates", "중복"),
+    ("hooks", "Hooks, settings and format", "훅·설정·형식"),
+    ("duplicates", "Duplicates and differing copies", "중복과 어긋난 사본"),
     ("tasks", "Overdue tasks", "기한 지난 할 일"),
     ("contradictions", "Contradicting rules", "서로 어긋나는 규칙"),
     ("unnecessary", "Unneeded or outdated rules", "불필요하거나 낡은 규칙"),
@@ -317,14 +279,17 @@ const LABELS: [(&str, &str, &str); 64] = [
     ("lost", "Points lost", "깎인 점수"),
     ("max", "Max", "최대"),
     ("item_score", "Score", "점수"),
-    ("score_note", "Score = 100 minus the points lost. It counts findings; it does not judge them. Items marked * come from Claude's reading of your files.", "점수 = 100 − 깎인 점수. 찾은 것의 수를 셀 뿐 판단이 아닙니다. *표 항목은 Claude가 파일을 읽고 찾은 것입니다."),
+    ("score_note", "Score = 100 minus the points lost. It counts findings; it does not judge them. Items marked * come from the agent's reading of your files.", "점수 = 100 − 깎인 점수. 찾은 것의 수를 셀 뿐 판단이 아닙니다. *표 항목은 에이전트가 파일을 읽고 찾은 것입니다."),
     ("start_title", "Files read at the start of every session", "세션마다 처음에 읽는 파일"),
     ("file", "File", "파일"),
     ("lines", "Lines", "줄"),
     ("kind", "Kind", "종류"),
     ("place", "Where", "자리"),
     ("what", "What is wrong", "무엇이 문제인가"),
-    ("note", "Claude's note", "Claude 의견"),
+    ("note", "Agent's note", "에이전트 의견"),
+    ("tool", "Tool", "도구"),
+    ("tools_line", "Tools checked", "점검한 도구"),
+    ("k_drift", "Copies differ", "도구별 사본 어긋남"),
     ("no_refs", "No broken references found.", "깨진 참조가 없습니다."),
     ("unclear", "paths could not be judged and are not counted.", "개의 경로는 판단할 수 없어 세지 않았습니다."),
     ("ignored", "findings are hidden by .context-health-ignore.", "건은 .context-health-ignore로 숨겼습니다."),
@@ -332,8 +297,8 @@ const LABELS: [(&str, &str, &str); 64] = [
     ("k_duplicate", "Duplicate", "중복"),
     ("k_unnecessary", "Unneeded", "불필요"),
     ("fix", "Suggested fix", "고치는 방법"),
-    ("no_rules", "Claude found no contradicting, duplicated or unneeded rules.", "서로 어긋나거나 겹치거나 불필요한 규칙을 찾지 못했습니다."),
-    ("not_analyzed", "Claude did not analyze this part.", "Claude가 이 부분을 분석하지 않았습니다."),
+    ("no_rules", "The agent found no contradicting, duplicated or unneeded rules.", "서로 어긋나거나 겹치거나 불필요한 규칙을 찾지 못했습니다."),
+    ("not_analyzed", "The agent did not analyze this part.", "에이전트가 이 부분을 분석하지 않았습니다."),
     ("u_sessions", "Sessions", "세션"),
     ("u_messages", "Your messages", "보낸 메시지"),
     ("u_tools", "Tool calls", "도구 호출"),
@@ -342,6 +307,7 @@ const LABELS: [(&str, &str, &str); 64] = [
     ("u_top", "Most used tools", "많이 쓴 도구"),
     ("u_range", "Period", "기간"),
     ("no_sessions", "No recent sessions were found for this project.", "이 프로젝트의 최근 세션을 찾지 못했습니다."),
+    ("u_by_tool", "Sessions by tool", "도구별 세션"),
     ("p_high", "High", "높음"),
     ("p_medium", "Medium", "보통"),
     ("p_low", "Low", "낮음"),
@@ -462,21 +428,31 @@ fn message(lang: &str, f: &Finding) -> String {
         "duplicate" if f.message.starts_with("same content") => format!("{}와 내용이 같습니다.", t),
         "duplicate" => format!("100자 넘는 줄 {}개가 {}에도 있습니다.", f.message.split(' ').next().unwrap_or(""), t),
         "overdue" => format!("기한 {}이 지난 할 일입니다.", t),
+        "drift" => {
+            let part = f.message.split("differs: ").nth(1).unwrap_or("");
+            let x = part.split(" lines only here").next().unwrap_or("?");
+            let y = part.split(", ").nth(1).and_then(|r| r.split(" only in ").next()).unwrap_or("?");
+            format!("다른 도구용 같은 지침의 사본({})과 다릅니다. 이 파일에만 {}줄, 사본에만 {}줄.", t, x, y)
+        }
+        "format" => f.message.replace("Antigravity skips this rule: it has no frontmatter (--- trigger: ... ---)", "Antigravity가 이 규칙을 읽지 않습니다: 머리말(--- trigger: ... ---)이 없음").replace("Antigravity skips this rule: the frontmatter has no trigger", "Antigravity가 이 규칙을 읽지 않습니다: 머리말에 trigger가 없음").replace("Antigravity skips this rule: unknown trigger", "Antigravity가 이 규칙을 읽지 않습니다: 모르는 trigger"),
+        "size" => format!("파일이 커서 {}가 뒷부분을 읽지 않습니다. ({})", if t == "codex" { "Codex" } else { "Antigravity" }, f.message.split(';').next().unwrap_or("")),
         _ => f.message.clone(),
     }
 }
 
-const NOT_CHECKED_KO: [&str; 3] = [
-    "규칙끼리 뜻이 어긋나는지는 Claude가 읽고 판단한 것이며 프로그램이 확인하지 않음",
+const NOT_CHECKED_KO: [&str; 5] = [
+    "규칙끼리 뜻이 어긋나는지는 에이전트가 읽고 판단한 것이며 프로그램이 확인하지 않음",
     "훅이 바르게 도는지 (파일이 있는지만 봄)",
-    "플러그인, MCP 서버, 기업 정책 파일",
+    "플러그인, 확장, MCP 서버, 기업 정책 파일",
+    "Codex 기억, Gemini 개인 기억, Antigravity 지식 항목 (도구가 만든 상태 파일)",
+    "Antigravity 앱과 IDE의 대화 (CLI 대화만 읽음)",
 ];
 
 fn kind_name(lang: &str, kind: &str) -> String {
     match kind {
         "import" => "@import".into(),
-        "link" | "path" | "hook" | "settings" | "duplicate" | "overdue" => {
-            let ko = [("link", "링크"), ("path", "경로"), ("hook", "훅"), ("settings", "설정"), ("duplicate", "중복"), ("overdue", "기한 지남")];
+        "link" | "path" | "hook" | "settings" | "duplicate" | "overdue" | "drift" | "format" | "size" => {
+            let ko = [("link", "링크"), ("path", "경로"), ("hook", "훅"), ("settings", "설정"), ("duplicate", "중복"), ("overdue", "기한 지남"), ("drift", "사본 어긋남"), ("format", "형식"), ("size", "크기")];
             if lang == "ko" {
                 ko.iter().find(|k| k.0 == kind).map(|k| k.1.to_string()).unwrap_or_default()
             } else {
@@ -501,8 +477,11 @@ pub fn html(p: &Page, clean: &Clean) -> String {
         ICON_LEAF, esc(&p.today), esc(t(l, "theme")), ICON_THEME));
     h.push_str("<main class=\"wrap\">\n");
     h.push_str(&format!("<h1 class=\"reveal\">{}</h1>\n", txt(&summary)));
-    h.push_str(&format!("<p class=\"lead reveal\">{} · {} · {}</p>\n",
-        esc(&clean.text(&p.project)), esc(&p.today), esc(&t(l, "checked_files").replace("{r}", &p.rule_files.to_string()).replace("{m}", &p.memory_files.to_string()))));
+    h.push_str(&format!("<p class=\"lead reveal\">{} · {} · {} · {}: {}</p>\n",
+        esc(&clean.text(&p.project)), esc(&p.today), esc(&t(l, "checked_files").replace("{r}", &p.rule_files.to_string()).replace("{m}", &p.memory_files.to_string())), esc(t(l, "tools_line")), esc(&p.tools.join(", "))));
+    let many = p.tools.len() > 1;
+    let tool_th = if many { format!("<th><button>{}</button></th>", esc(t(l, "tool"))) } else { String::new() };
+    let tool_td = |v: &str| if many { format!("<td>{}</td>", esc(v)) } else { String::new() };
     let rule_issues = a.rules.len();
     let kpi = |label: &str, value: String, count: Option<String>, delta: &str, cls: &str| -> String {
         let data = count.map(|c| format!(" data-count=\"{}\"", c)).unwrap_or_default();
@@ -544,9 +523,9 @@ pub fn html(p: &Page, clean: &Clean) -> String {
     if p.start.is_empty() {
         h.push_str(&format!("<p class=\"note\">{}</p>\n", esc(t(l, "no_start"))));
     } else {
-        h.push_str(&format!("<div class=\"table-wrap\"><table data-sortable><thead><tr><th><button>{}</button></th><th class=\"num\"><button>{}</button></th><th class=\"num\"><button>{}</button></th></tr></thead><tbody>\n", esc(t(l, "file")), esc(t(l, "lines")), esc(t(l, "chars"))));
+        h.push_str(&format!("<div class=\"table-wrap\"><table data-sortable><thead><tr>{}<th><button>{}</button></th><th class=\"num\"><button>{}</button></th><th class=\"num\"><button>{}</button></th></tr></thead><tbody>\n", tool_th, esc(t(l, "file")), esc(t(l, "lines")), esc(t(l, "chars"))));
         for f in &p.start {
-            h.push_str(&format!("<tr><td><code>{}</code></td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>\n", esc(&clean.text(&f.path)), f.lines, f.chars));
+            h.push_str(&format!("<tr>{}<td><code>{}</code></td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>\n", tool_td(&f.tool), esc(&clean.text(&f.path)), f.lines, f.chars));
         }
         h.push_str("</tbody></table></div>\n");
     }
@@ -556,13 +535,13 @@ pub fn html(p: &Page, clean: &Clean) -> String {
     if p.findings.is_empty() {
         h.push_str(&format!("<p class=\"note\">{}</p>\n", esc(t(l, "no_refs"))));
     } else {
-        h.push_str(&format!("<div class=\"table-wrap\"><table data-sortable><thead><tr><th><button>{}</button></th><th><button>{}</button></th><th><button>{}</button></th><th><button>{}</button></th></tr></thead><tbody>\n",
-            esc(t(l, "kind")), esc(t(l, "place")), esc(t(l, "what")), esc(t(l, "note"))));
+        h.push_str(&format!("<div class=\"table-wrap\"><table data-sortable><thead><tr>{}<th><button>{}</button></th><th><button>{}</button></th><th><button>{}</button></th><th><button>{}</button></th></tr></thead><tbody>\n",
+            tool_th, esc(t(l, "kind")), esc(t(l, "place")), esc(t(l, "what")), esc(t(l, "note"))));
         for f in p.findings {
             let at = if f.line > 0 { format!("{}:{}", f.file, f.line) } else { f.file.clone() };
             let note = a.finding_notes.get(&f.key()).map(|n| txt(n)).unwrap_or_default();
-            h.push_str(&format!("<tr><td><span class=\"badge warn\">{}</span></td><td><code>{}</code></td><td class=\"text\">{}</td><td class=\"text\">{}</td></tr>\n",
-                esc(&kind_name(l, f.kind)), esc(&clean.text(&at)), esc(&clean.text(&message(l, f))), note));
+            h.push_str(&format!("<tr>{}<td><span class=\"badge warn\">{}</span></td><td><code>{}</code></td><td class=\"text\">{}</td><td class=\"text\">{}</td></tr>\n",
+                tool_td(&f.tool), esc(&kind_name(l, f.kind)), esc(&clean.text(&at)), esc(&clean.text(&message(l, f))), note));
         }
         h.push_str("</tbody></table></div>\n");
     }
@@ -610,6 +589,14 @@ pub fn html(p: &Page, clean: &Clean) -> String {
         h.push_str(&kpi(t(l, "u_interrupts"), st.interrupts.to_string(), None, "", ""));
         h.push_str(&kpi(t(l, "u_avg"), st.average_message_chars.to_string(), None, &esc(t(l, "chars")), ""));
         h.push_str("</section>\n");
+        if st.by_tool.len() > 1 {
+            let max = st.by_tool.iter().map(|x| x.1).max().unwrap_or(1).max(1);
+            h.push_str(&format!("<h2>{}</h2>\n<div class=\"card chart\">\n", esc(t(l, "u_by_tool"))));
+            for (name, n) in &st.by_tool {
+                h.push_str(&format!("<div class=\"bar-row\"><span>{}</span><div class=\"bar-track\"><div class=\"bar-fill\" data-w=\"{}\"></div></div><span class=\"num\">{}</span></div>\n", esc(name), n * 100 / max, n));
+            }
+            h.push_str("</div>\n");
+        }
         if let Some(max) = st.top_tools.first().map(|x| x.1) {
             h.push_str(&format!("<h2>{}</h2>\n<div class=\"card chart\">\n", esc(t(l, "u_top"))));
             for (name, n) in &st.top_tools {

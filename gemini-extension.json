@@ -1,0 +1,5 @@
+{
+  "name": "context-health",
+  "version": "0.3.0",
+  "description": "Checks the context that coding agents read for a project (Claude Code, Codex, Gemini CLI, Antigravity: instruction files, rules, memory, settings, hooks) and recent sessions, and writes one HTML report with scores, problems, improvements and a prompt to paste. Windows x64."
+}

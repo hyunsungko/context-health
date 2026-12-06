@@ -1,5 +1,5 @@
 use crate::scan;
-use crate::scope::{Doc, Group, Scope};
+use crate::scope::{labels, Doc, Group, Scope, Tool, Walk};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,6 +14,7 @@ pub struct Finding {
     pub target: String,
     pub message: String,
     pub counted: bool,
+    pub tool: String,
 }
 
 impl Finding {
@@ -102,6 +103,11 @@ pub fn display(scope: &Scope, p: &Path) -> String {
             return format!("$CLAUDE_CONFIG_DIR/{}", slash(r));
         }
     }
+    if let Ok(r) = p.strip_prefix(&scope.codex) {
+        if scope.codex != scope.home.join(".codex") {
+            return format!("$CODEX_HOME/{}", slash(r));
+        }
+    }
     if let Ok(r) = p.strip_prefix(&scope.home) {
         return format!("~/{}", slash(r));
     }
@@ -119,6 +125,8 @@ fn expand(scope: &Scope, t: &str) -> String {
         .replace("${CLAUDE_PROJECT_DIR}", &root)
         .replace("$CLAUDE_PROJECT_DIR", &root)
         .replace("%CLAUDE_PROJECT_DIR%", &root)
+        .replace("${GEMINI_PROJECT_DIR}", &root)
+        .replace("$GEMINI_PROJECT_DIR", &root)
         .replace("${HOME}", &home)
         .replace("$HOME", &home)
         .replace("%USERPROFILE%", &home);
@@ -145,7 +153,7 @@ enum Verdict {
 fn bases(scope: &Scope, doc: &Doc) -> Vec<PathBuf> {
     let dir = doc.path.parent().map(Path::to_path_buf).unwrap_or_else(|| scope.root.clone());
     if doc.user {
-        vec![dir, scope.claude.clone(), scope.home.clone()]
+        vec![dir, scope.claude.clone(), scope.codex.clone(), scope.gemini.clone(), scope.home.clone()]
     } else {
         vec![dir, scope.root.clone()]
     }
@@ -262,12 +270,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn finding(scope: &Scope, doc: &Doc, kind: &'static str, line: usize, target: &str, message: String, counted: bool) -> Finding {
-    Finding { kind, file: display(scope, &doc.path), line, target: target.to_string(), message, counted }
-}
-
-fn is_claude_md(doc: &Doc) -> bool {
-    let n = doc.path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    n == "claude.md" || n == "claude.local.md"
+    Finding { kind, file: display(scope, &doc.path), line, target: target.to_string(), message, counted, tool: labels(&doc.tools) }
 }
 
 pub fn references(scope: &Scope) -> Vec<Finding> {
@@ -303,7 +306,7 @@ pub fn references(scope: &Scope) -> Vec<Finding> {
                     out.push(finding(scope, doc, "link", line.no, &t, format!("markdown link points to a missing file: {}", t), counted));
                 }
             }
-            if is_claude_md(doc) {
+            if doc.imports {
                 for c in import_re().captures_iter(&line.plain) {
                     let t = c[1].trim_end_matches(['.', ',', ';', ':', ')']).to_string();
                     let shaped = t.starts_with("~/") || t.starts_with("./") || t.starts_with("../") || t.starts_with('/') || drive_re().is_match(&t) || ext_re().is_match(&t);
@@ -354,8 +357,51 @@ fn mirror_group(docs: &[&Doc]) -> bool {
     })
 }
 
-pub fn duplicates(scope: &Scope) -> Vec<Finding> {
+fn tool_copy_pair(a: &Doc, b: &Doc) -> bool {
+    if !(a.instruction && b.instruction) || a.tools == b.tools || a.tools.is_empty() || b.tools.is_empty() {
+        return false;
+    }
+    a.path.parent() == b.path.parent() || (a.user && b.user)
+}
+
+fn drift(scope: &Scope) -> (Vec<Finding>, HashSet<(usize, usize)>) {
     let mut out = Vec::new();
+    let mut pairs = HashSet::new();
+    let sets: Vec<HashSet<String>> = scope
+        .docs
+        .iter()
+        .map(|d| scan::lines(&d.text).iter().map(|l| norm_line(&l.raw)).filter(|l| l.chars().count() >= 20).collect())
+        .collect();
+    for a in 0..scope.docs.len() {
+        for b in a + 1..scope.docs.len() {
+            let (da, db) = (&scope.docs[a], &scope.docs[b]);
+            if !tool_copy_pair(da, db) || da.text.trim() == db.text.trim() {
+                continue;
+            }
+            let shared = sets[a].intersection(&sets[b]).count();
+            let small = sets[a].len().min(sets[b].len());
+            if small >= 5 && shared * 2 >= small {
+                let only_a = sets[a].difference(&sets[b]).count();
+                let only_b = sets[b].difference(&sets[a]).count();
+                let other = display(scope, &db.path);
+                pairs.insert((a, b));
+                out.push(finding(
+                    scope,
+                    da,
+                    "drift",
+                    1,
+                    &other,
+                    format!("copy of the same instructions for another tool ({}) differs: {} lines only here, {} only in {}", labels(&db.tools), only_a, only_b, other),
+                    true,
+                ));
+            }
+        }
+    }
+    (out, pairs)
+}
+
+pub fn duplicates(scope: &Scope) -> Vec<Finding> {
+    let (mut out, drifted) = drift(scope);
     let mut by_text: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, d) in scope.docs.iter().enumerate() {
         if d.text.trim().len() >= 200 {
@@ -389,7 +435,7 @@ pub fn duplicates(scope: &Scope) -> Vec<Finding> {
         v.sort();
         for a in 0..v.len() {
             for b in a + 1..v.len() {
-                if !(same_files.contains(&v[a]) && same_files.contains(&v[b])) {
+                if !(same_files.contains(&v[a]) && same_files.contains(&v[b])) && !drifted.contains(&(v[a], v[b])) {
                     *pairs.entry((v[a], v[b])).or_default() += 1;
                 }
             }
@@ -465,46 +511,89 @@ fn line_of(text: &str, needle: &str) -> usize {
     text.find(needle).map(|i| text[..i].matches('\n').count() + 1).unwrap_or(0)
 }
 
-fn commands(v: &serde_json::Value) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Some(hooks) = v.get("hooks").and_then(|h| h.as_object()) {
-        for (event, groups) in hooks {
-            for g in groups.as_array().into_iter().flatten() {
-                for h in g.get("hooks").and_then(|x| x.as_array()).into_iter().flatten() {
-                    if let Some(c) = h.get("command").and_then(|c| c.as_str()) {
-                        out.push((event.clone(), c.to_string()));
-                    }
+fn collect(v: &serde_json::Value, event: &str, out: &mut Vec<(String, String)>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for key in ["command", "commandWindows", "command_windows"] {
+                if let Some(c) = m.get(key).and_then(|c| c.as_str()) {
+                    out.push((event.to_string(), c.to_string()));
+                }
+            }
+            for (k, x) in m {
+                if x.is_object() || x.is_array() {
+                    let next = if k.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) { k.as_str() } else { event };
+                    collect(x, next, out);
                 }
             }
         }
+        serde_json::Value::Array(a) => {
+            for x in a {
+                collect(x, event, out);
+            }
+        }
+        _ => {}
     }
-    if let Some(c) = v.get("statusLine").and_then(|s| s.get("command")).and_then(|c| c.as_str()) {
-        out.push(("statusLine".to_string(), c.to_string()));
+}
+
+fn commands(v: &serde_json::Value, walk: Walk) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    match walk {
+        Walk::Whole => collect(v, "hook", &mut out),
+        Walk::Hooks | Walk::HooksAndStatus => {
+            if let Some(h) = v.get("hooks") {
+                collect(h, "hook", &mut out);
+            }
+        }
+        Walk::Nothing => {}
+    }
+    if walk == Walk::HooksAndStatus {
+        if let Some(c) = v.get("statusLine").and_then(|s| s.get("command")).and_then(|c| c.as_str()) {
+            out.push(("statusLine".to_string(), c.to_string()));
+        }
     }
     out
+}
+
+pub fn hook_list(scope: &Scope) -> Vec<(Tool, String, String, String)> {
+    let mut out = Vec::new();
+    for st in &scope.settings {
+        if let Ok(v) = parse(&st.path, st.toml) {
+            for (event, cmd) in commands(&v, st.walk) {
+                out.push((st.tool, display(scope, &st.path), event, cmd));
+            }
+        }
+    }
+    out
+}
+
+fn parse(path: &Path, toml: bool) -> Result<serde_json::Value, (usize, String)> {
+    let text = crate::scope::read_text(path).map_err(|e| (0, format!("cannot read settings file: {}", e)))?;
+    if toml {
+        toml::from_str::<serde_json::Value>(&text).map_err(|e| {
+            let line = e.span().map(|r| text[..r.start.min(text.len())].matches('\n').count() + 1).unwrap_or(0);
+            (line, format!("settings file is not valid TOML: {}", e.message()))
+        })
+    } else {
+        serde_json::from_str(&text).map_err(|e| (e.line(), format!("settings file is not valid JSON: {}", e)))
+    }
 }
 
 pub fn hooks(scope: &Scope) -> (Vec<Finding>, usize) {
     let mut out = Vec::new();
     let mut checked = 0;
-    for (path, user) in &scope.settings {
-        let file = display(scope, path);
-        let text = match crate::scope::read_text(path) {
-            Ok(t) => t,
-            Err(e) => {
-                out.push(Finding { kind: "settings", file, line: 0, target: String::new(), message: format!("cannot read settings file: {}", e), counted: true });
-                continue;
-            }
-        };
-        let v: serde_json::Value = match serde_json::from_str(&text) {
+    for st in &scope.settings {
+        let file = display(scope, &st.path);
+        let tool = st.tool.label().to_string();
+        let v = match parse(&st.path, st.toml) {
             Ok(v) => v,
-            Err(e) => {
-                out.push(Finding { kind: "settings", file, line: e.line(), target: String::new(), message: format!("settings file is not valid JSON: {}", e), counted: true });
+            Err((line, message)) => {
+                out.push(Finding { kind: "settings", file, line, target: String::new(), message, counted: true, tool });
                 continue;
             }
         };
+        let text = crate::scope::read_text(&st.path).unwrap_or_default();
         let mut seen = HashSet::new();
-        for (event, cmd) in commands(&v) {
+        for (event, cmd) in commands(&v, st.walk) {
             checked += 1;
             for w in shell_words(&cmd) {
                 let e = expand(scope, &w);
@@ -513,7 +602,7 @@ pub fn hooks(scope: &Scope) -> (Vec<Finding>, usize) {
                 if !script || e.contains('$') || e.contains('%') || e.contains('*') {
                     continue;
                 }
-                let (p, counted) = if is_absolute(&e) { (PathBuf::from(&e), true) } else { (scope.root.join(&e), !*user) };
+                let (p, counted) = if is_absolute(&e) { (PathBuf::from(&e), true) } else { (scope.root.join(&e), !st.user) };
                 if !exists(&p) && seen.insert(w.clone()) {
                     let name = Path::new(&w).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     out.push(Finding {
@@ -523,10 +612,63 @@ pub fn hooks(scope: &Scope) -> (Vec<Finding>, usize) {
                         target: w.clone(),
                         message: format!("{} hook runs a file that does not exist: {}", event, w),
                         counted,
+                        tool: tool.clone(),
                     });
                 }
             }
         }
     }
     (out, checked)
+}
+
+const TRIGGERS: [&str; 4] = ["always_on", "model_decision", "glob", "manual"];
+
+pub fn formats(scope: &Scope) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for doc in &scope.docs {
+        if doc.rule_file {
+            let problem = if !crate::scope::has_front(&doc.text) {
+                Some("Antigravity skips this rule: it has no frontmatter (--- trigger: ... ---)".to_string())
+            } else {
+                match crate::scope::front_value(&doc.text, "trigger") {
+                    None => Some("Antigravity skips this rule: the frontmatter has no trigger".to_string()),
+                    Some(t) if !TRIGGERS.contains(&t.as_str()) => Some(format!("Antigravity skips this rule: unknown trigger {}", t)),
+                    Some(t) if t == "model_decision" && crate::scope::front_value(&doc.text, "description").map(|d| d.is_empty()).unwrap_or(true) => {
+                        Some("Antigravity rule with trigger model_decision needs a description".to_string())
+                    }
+                    Some(t) if t == "glob" && crate::scope::front_value(&doc.text, "globs").or_else(|| crate::scope::front_value(&doc.text, "glob")).map(|d| d.is_empty()).unwrap_or(true) => {
+                        Some("Antigravity rule with trigger glob needs globs".to_string())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(m) = problem {
+                out.push(Finding { kind: "format", file: display(scope, &doc.path), line: 1, target: "frontmatter".into(), message: m, counted: true, tool: Tool::Antigravity.label().into() });
+            }
+        }
+        let bytes = doc.text.len();
+        if doc.tools.contains(&Tool::Codex) && doc.instruction && bytes > scope.codex_limit {
+            out.push(Finding {
+                kind: "size",
+                file: display(scope, &doc.path),
+                line: 0,
+                target: "codex".into(),
+                message: format!("{} bytes; Codex reads at most {} bytes of instruction files (project_doc_max_bytes)", bytes, scope.codex_limit),
+                counted: true,
+                tool: Tool::Codex.label().into(),
+            });
+        }
+        if doc.tools.contains(&Tool::Antigravity) && (doc.instruction || doc.rule_file) && bytes > 24_000 {
+            out.push(Finding {
+                kind: "size",
+                file: display(scope, &doc.path),
+                line: 0,
+                target: "antigravity".into(),
+                message: format!("{} bytes; Antigravity reads at most 24000 bytes of a rule file", bytes),
+                counted: true,
+                tool: Tool::Antigravity.label().into(),
+            });
+        }
+    }
+    out
 }

@@ -1,12 +1,22 @@
 {
   "name": "context-health",
-  "description": "Checks the context Claude Code reads for a project (CLAUDE.md, AGENTS.md, rules, memory, hook settings) and recent sessions, and writes one HTML report with item scores, broken references, contradicting or unneeded rules, how you use the agent, what to improve and a prompt to paste. Windows x64.",
-  "version": "0.2.1",
+  "description": "Checks the context that coding agents read for a project (Claude Code, Codex, Gemini CLI, Antigravity: instruction files, rules, memory, settings, hooks) and recent sessions, and writes one HTML report with scores, problems, improvements and a prompt to paste. Windows x64.",
+  "version": "0.3.0",
   "author": {
     "name": "hyunsungko"
   },
   "homepage": "https://github.com/hyunsungko/context-health",
   "repository": "https://github.com/hyunsungko/context-health",
   "license": "MIT",
-  "keywords": ["claude-md", "context", "memory", "rules", "hooks", "audit", "report"]
+  "keywords": [
+    "claude-md",
+    "agents-md",
+    "gemini-md",
+    "context",
+    "memory",
+    "rules",
+    "hooks",
+    "audit",
+    "report"
+  ]
 }

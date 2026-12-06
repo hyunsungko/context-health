@@ -5,14 +5,14 @@
   },
   "metadata": {
     "description": "context-health plugin for Claude Code",
-    "version": "0.2.1"
+    "version": "0.3.0"
   },
   "plugins": [
     {
       "name": "context-health",
       "source": "./",
-      "description": "Checks the context Claude Code reads for a project and recent sessions, and writes one HTML report with scores, problems, improvements and a prompt to paste. Windows x64.",
-      "version": "0.2.1",
+      "description": "Checks the context that coding agents read for a project (Claude Code, Codex, Gemini CLI, Antigravity: instruction files, rules, memory, settings, hooks) and recent sessions, and writes one HTML report with scores, problems, improvements and a prompt to paste. Windows x64.",
+      "version": "0.3.0",
       "author": {
         "name": "hyunsungko"
       },
