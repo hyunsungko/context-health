@@ -1,7 +1,7 @@
 {
   "name": "context-health",
   "description": "Checks the context Claude Code reads for a project (CLAUDE.md, AGENTS.md, rules, memory, hook settings) and recent sessions, and writes one HTML report with item scores, broken references, contradicting or unneeded rules, how you use the agent, what to improve and a prompt to paste. Windows x64.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": {
     "name": "hyunsungko"
   },

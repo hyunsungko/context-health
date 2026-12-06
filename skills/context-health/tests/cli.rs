@@ -469,6 +469,7 @@ fn report_writes_one_page_with_analysis() {
         assert!(html.contains(want), "missing {}", want);
     }
     assert!(html.contains("~\\.claude\\CLAUDE.md:1"));
+    assert!(!html.contains("http://") && !html.contains("https://"), "the page must not load anything from the internet");
     assert!(!html.contains(&home) && !html.contains("someone@example.com") && !html.contains("sk-abcdefghijklmnopqrstuvwxyz123456"));
     assert!(html.contains(r#"<td class="num">2</td><td class="num">1</td><td class="num">1</td><td class="num">10</td><td class="num">90</td>"#) || html.contains("data-w=\"80\""));
     let v = run(&f, &[]);

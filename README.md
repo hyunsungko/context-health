@@ -40,7 +40,7 @@ One HTML page, opened in your browser (saved by default in `~/.claude/context-he
 - **What to improve**: a list, most important first.
 - **Prompt to paste**: a prompt with a copy button. Paste it into your agent to make the fixes one by one, with your OK.
 
-The page does not quote your messages. Paths under your home folder are shown as `~`, and e-mail addresses and strings that look like keys are hidden. The program only reads files, except this one page. Claude changes your files only when you agree.
+The page does not quote your messages. Paths under your home folder are shown as `~`, and e-mail addresses and strings that look like keys are hidden. The page loads nothing from the internet. The program only reads files, except this one page, and sends nothing anywhere. Claude changes your files only when you agree.
 
 ## How to use it
 
@@ -58,7 +58,7 @@ Run the program alone for the counted findings only. Output for a small demo pro
 
 ```
 > context-health.exe --today 2026-06-15
-context-health 0.2.0  C:\work\my-app
+context-health 0.2.1  C:\work\my-app
 Checked 1 rule files, 0 memory files, 1 task files, 1 settings files (2 hook commands). Date 2026-06-15.
 Memory folder: none found for this project
 

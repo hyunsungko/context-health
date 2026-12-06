@@ -495,7 +495,7 @@ pub fn html(p: &Page, clean: &Clean) -> String {
     let mut h = String::new();
     let start_chars: usize = p.start.iter().map(|f| f.chars).sum();
     let summary = if a.summary.trim().is_empty() { t(l, "default_summary").replace("{s}", &p.score.to_string()) } else { a.summary.clone() };
-    h.push_str(&format!("<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} · {}</title>\n<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css\">\n<style>\n{}\n</style>\n</head>\n<body>\n",
+    h.push_str(&format!("<!doctype html>\n<html lang=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} · {}</title>\n<style>\n{}\n</style>\n</head>\n<body>\n",
         if l == "ko" { "ko" } else { "en" }, esc(t(l, "title")), esc(&clean.text(&p.project)), CSS));
     h.push_str(&format!("<header><div class=\"wrap bar\"><div class=\"brand\"><i>{}</i><span>context-health</span></div><div class=\"spacer\"></div><span class=\"meta\">{}</span><button class=\"btn icon\" id=\"theme\" aria-label=\"{}\">{}</button></div></header>\n",
         ICON_LEAF, esc(&p.today), esc(t(l, "theme")), ICON_THEME));
