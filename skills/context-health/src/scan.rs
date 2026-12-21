@@ -3,9 +3,14 @@ pub struct Line {
     pub raw: String,
     pub plain: String,
     pub spans: Vec<String>,
+    pub block: bool,
 }
 
 pub fn lines(text: &str) -> Vec<Line> {
+    all_lines(text).into_iter().filter(|l| !l.block).collect()
+}
+
+pub fn all_lines(text: &str) -> Vec<Line> {
     let mut out = Vec::new();
     let mut fence: Option<String> = None;
     let mut front = text.lines().next().map(|l| l.trim_end() == "---").unwrap_or(false);
@@ -21,6 +26,8 @@ pub fn lines(text: &str) -> Vec<Line> {
         if let Some(mark) = &fence {
             if t.starts_with(mark.as_str()) && t[mark.len()..].trim().is_empty() {
                 fence = None;
+            } else {
+                out.push(Line { no, raw: raw.to_string(), plain: String::new(), spans: vec![raw.trim().to_string()], block: true });
             }
             continue;
         }
@@ -32,7 +39,7 @@ pub fn lines(text: &str) -> Vec<Line> {
             }
         }
         let (plain, spans) = split_code(raw);
-        out.push(Line { no, raw: raw.to_string(), plain, spans });
+        out.push(Line { no, raw: raw.to_string(), plain, spans, block: false });
     }
     out
 }

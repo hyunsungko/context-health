@@ -1,4 +1,6 @@
 mod checks;
+mod context;
+mod group;
 mod report;
 mod scan;
 mod scope;
@@ -15,7 +17,7 @@ const RULES: [(&str, &str, f64, f64); 10] = [
     ("settings", "settings file unreadable or not valid JSON/TOML", 5.0, 15.0),
     ("hook", "hook or status line runs a missing file", 3.0, 15.0),
     ("format", "Antigravity rule file the tool will skip", 1.0, 5.0),
-    ("size", "instruction file larger than the tool reads", 1.0, 5.0),
+    ("size", "instruction file or MEMORY.md larger than the tool reads", 1.0, 5.0),
     ("import", "@import points to a missing file", 3.0, 15.0),
     ("link", "markdown link points to a missing file", 1.0, 10.0),
     ("path", "path named in the text does not exist", 1.0, 10.0),
@@ -24,13 +26,14 @@ const RULES: [(&str, &str, f64, f64); 10] = [
     ("overdue", "open task past its due date", 0.5, 5.0),
 ];
 
-const NOT_CHECKED: [&str; 6] = [
+const NOT_CHECKED: [&str; 7] = [
     "whether hooks run correctly (only that their files exist)",
     "contradictions in meaning between rules",
     "plugins, extensions, MCP servers and enterprise policy files",
     "Codex memories, Gemini private memory and Antigravity knowledge items (state the tools generate)",
     "Antigravity App and IDE conversations (only the CLI's are read)",
     "whether a path that is only named (not linked) is meant to exist yet",
+    "whether the agent really read the files it lists as read",
 ];
 
 const HELP: &str = "context-health: check the files that Claude Code, Codex, Gemini CLI and Antigravity read for broken references, duplicates and overdue tasks.
@@ -39,6 +42,7 @@ Usage:
   context-health [PROJECT_DIR] [options]            check and print the findings
   context-health prepare [PROJECT_DIR] [options]    print the findings, the files to read and a digest of recent sessions
   context-health report [PROJECT_DIR] [options]     write one HTML report
+  context-health --group FOLDER [options]           check every project below FOLDER and print one table
 
 Options:
   --tool LIST         tools to check, comma separated: claude, codex, gemini, antigravity, or auto (default:
@@ -46,6 +50,8 @@ Options:
   --user              also check your user-level files (global instruction files, rules, settings and hooks;
                       also agents, commands and skills). prepare and report always include the global
                       instruction files, rules, settings and hooks; --user adds agents, commands and skills
+  --group FOLDER      check every project below FOLDER, one by one, and print one table (also with --json)
+  --context FILE      report: file with the text that Claude Code's /context prints
   --analysis FILE     report: JSON file with the agent's analysis
   --out FILE          report: where to write the HTML (default: HOME/.context-health/<project>-<date>.html)
   --lang en|ko        report: language of the page labels (default: en)
@@ -80,6 +86,7 @@ struct Scanned {
     settings: usize,
     hook_commands: usize,
     memory_dir: Option<String>,
+    files_to_read: usize,
     files: Vec<String>,
 }
 
@@ -94,6 +101,7 @@ struct Report {
     deductions: Vec<Deduction>,
     findings: Vec<Finding>,
     unclear: Vec<Finding>,
+    old_records: Vec<Finding>,
     ignored: usize,
     unreadable: Vec<String>,
     scanned: Scanned,
@@ -110,6 +118,8 @@ enum Cmd {
 struct Args {
     cmd: Cmd,
     analysis: Option<PathBuf>,
+    context: Option<PathBuf>,
+    group: Option<PathBuf>,
     out: Option<PathBuf>,
     lang: String,
     sessions: usize,
@@ -158,7 +168,7 @@ fn today_local() -> Day {
 }
 
 fn parse_args() -> Result<Option<Args>, String> {
-    let mut a = Args { cmd: Cmd::Check, analysis: None, out: None, lang: "en".into(), sessions: 10, root: PathBuf::from("."), user: false, all: false, json: false, today: None, home: None, claude: None, codex: None, tools: None };
+    let mut a = Args { cmd: Cmd::Check, analysis: None, context: None, group: None, out: None, lang: "en".into(), sessions: 10, root: PathBuf::from("."), user: false, all: false, json: false, today: None, home: None, claude: None, codex: None, tools: None };
     let mut it = std::env::args().skip(1);
     let mut root_set = false;
     let mut first = true;
@@ -202,6 +212,8 @@ fn parse_args() -> Result<Option<Args>, String> {
                 }
             }
             "--analysis" => a.analysis = Some(PathBuf::from(value("--analysis")?)),
+            "--context" => a.context = Some(PathBuf::from(value("--context")?)),
+            "--group" => a.group = Some(PathBuf::from(value("--group")?)),
             "--out" => a.out = Some(PathBuf::from(value("--out")?)),
             "--lang" => {
                 let v = value("--lang")?;
@@ -218,6 +230,9 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             s => return Err(format!("unexpected argument {}", s)),
         }
+    }
+    if a.group.is_some() && (a.cmd != Cmd::Check || root_set) {
+        return Err("--group checks a folder of projects; use it without prepare, report or a project folder".into());
     }
     Ok(Some(a))
 }
@@ -280,6 +295,13 @@ fn print_text(r: &Report, all: bool) {
             println!("      ignore key: {}", f.key());
         }
     }
+    if !r.old_records.is_empty() {
+        println!();
+        println!("Old records ({}), not counted. The line says the file was removed or moved, or is a finished task, and the path does not exist:", r.old_records.len());
+        for f in &r.old_records {
+            println!("  [{}] {}:{}  {}", f.kind, f.file, f.line, f.target);
+        }
+    }
     if !r.unclear.is_empty() {
         println!();
         if all {
@@ -316,7 +338,8 @@ fn check(root: &Path, sc: &scope::Scope, today: Day) -> Report {
     let ignored = before - all.len();
     let order = |k: &str| RULES.iter().position(|r| r.0 == k).unwrap_or(99);
     all.sort_by(|x, y| (order(x.kind), &x.file, x.line).cmp(&(order(y.kind), &y.file, y.line)));
-    let (findings, unclear): (Vec<Finding>, Vec<Finding>) = all.into_iter().partition(|f| f.counted);
+    let (old_records, now): (Vec<Finding>, Vec<Finding>) = all.into_iter().partition(|f| f.old);
+    let (findings, unclear): (Vec<Finding>, Vec<Finding>) = now.into_iter().partition(|f| f.counted);
     let (value, deductions) = score(&findings);
 
     let count = |g: Group| sc.docs.iter().filter(|d| d.group == g).count();
@@ -330,6 +353,7 @@ fn check(root: &Path, sc: &scope::Scope, today: Day) -> Report {
         deductions,
         findings,
         unclear,
+        old_records,
         ignored,
         unreadable: sc.unreadable.iter().map(|(p, e)| format!("{}: {}", checks::display(sc, p), e)).collect(),
         scanned: Scanned {
@@ -339,6 +363,7 @@ fn check(root: &Path, sc: &scope::Scope, today: Day) -> Report {
             settings: sc.settings.len(),
             hook_commands,
             memory_dir: sc.memory_dir.as_ref().map(|m| checks::display(sc, m)),
+            files_to_read: report::reading_list(sc).len(),
             files: sc.docs.iter().map(|d| format!("{}: {}", d.group.name(), checks::display(sc, &d.path))).collect(),
         },
         not_checked: NOT_CHECKED.to_vec(),
@@ -348,7 +373,7 @@ fn check(root: &Path, sc: &scope::Scope, today: Day) -> Report {
 fn prepare(r: &Report, sc: &scope::Scope, limit: usize) {
     print_text(r, true);
     println!();
-    println!("== Files to read ==");
+    println!("== Files to read ({}) ==", report::reading_list(sc).len());
     println!("Read these files to find rules that contradict each other, repeat each other, or are no longer needed.");
     println!("\"start\" marks files the tool reads at the start of every session. The tool names are in brackets.");
     let start = report::start_files(sc);
@@ -357,7 +382,7 @@ fn prepare(r: &Report, sc: &scope::Scope, limit: usize) {
     }
     for d in &sc.docs {
         let shown = checks::display(sc, &d.path);
-        if start.iter().any(|s| s.path == shown) {
+        if start.iter().any(|s| scope::real(&s.full) == scope::real(&d.path)) {
             continue;
         }
         println!("  {:<7} [{}] {}  ({} lines)", d.group.name(), scope::labels(&d.tools), shown, d.text.lines().count());
@@ -376,7 +401,14 @@ fn prepare(r: &Report, sc: &scope::Scope, limit: usize) {
     print!("{}", sessions::digest(&list));
 }
 
-fn write_report(a: &Args, r: &Report, sc: &scope::Scope) -> Result<(PathBuf, i64, usize, usize), String> {
+struct Written {
+    path: PathBuf,
+    rules: usize,
+    read: usize,
+    total: usize,
+}
+
+fn write_report(a: &Args, r: &Report, sc: &scope::Scope) -> Result<Written, String> {
     let analysis: report::Analysis = match &a.analysis {
         Some(p) => {
             let text = scope::read_text(p).map_err(|e| format!("cannot read {}: {}", p.display(), e))?;
@@ -384,18 +416,29 @@ fn write_report(a: &Args, r: &Report, sc: &scope::Scope) -> Result<(PathBuf, i64
         }
         None => report::Analysis::default(),
     };
+    let loaded = a.context.as_ref().and_then(|p| match context::read(p, sc) {
+        Ok(x) => Some(x),
+        Err(e) => {
+            println!("The --context file {} was not used: {}.", p.display(), e);
+            None
+        }
+    });
     let list = sessions::recent(sc, a.sessions);
-    let (score, categories) = report::categories(&r.findings, &analysis);
+    let reading = report::reading(sc, &analysis);
+    let (read, total) = (reading.read, reading.total);
     let project = sc.root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "project".into());
     let page = report::Page {
         lang: &a.lang,
         version: r.version,
         project: project.clone(),
         today: r.today.clone(),
-        score,
-        categories,
+        score: r.score,
+        categories: report::categories(&r.findings),
         findings: &r.findings,
         unclear: r.unclear.len(),
+        old: &r.old_records,
+        reading,
+        loaded,
         ignored: r.ignored,
         rule_files: r.scanned.rules,
         memory_files: r.scanned.memory,
@@ -414,7 +457,12 @@ fn write_report(a: &Args, r: &Report, sc: &scope::Scope) -> Result<(PathBuf, i64
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot make {}: {}", parent.display(), e))?;
     }
     std::fs::write(&out, html).map_err(|e| format!("cannot write {}: {}", out.display(), e))?;
-    Ok((absolute(&out), score, r.findings.len(), analysis.rules.len()))
+    Ok(Written { path: absolute(&out), rules: analysis.rules.len(), read, total })
+}
+
+fn homes_of(a: &Args, home: &Path, claude: &Path) -> scope::Homes {
+    let codex = absolute(&a.codex.clone().or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from)).unwrap_or_else(|| home.join(".codex")));
+    scope::Homes { gemini: home.join(".gemini"), home: home.to_path_buf(), claude: claude.to_path_buf(), codex }
 }
 
 fn main() -> ExitCode {
@@ -426,7 +474,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let root = absolute(&a.root);
+    let root = absolute(a.group.as_ref().unwrap_or(&a.root));
     if !root.is_dir() {
         eprintln!("context-health: not a folder: {}", root.display());
         return ExitCode::from(2);
@@ -446,8 +494,10 @@ fn main() -> ExitCode {
         (_, true) => User::All,
         (_, false) => User::Core,
     };
-    let codex = absolute(&a.codex.clone().or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from)).unwrap_or_else(|| home.join(".codex")));
-    let homes = scope::Homes { gemini: home.join(".gemini"), home, claude, codex };
+    if a.group.is_some() {
+        return group::run(&a, &root, &home, &claude, today, user);
+    }
+    let homes = homes_of(&a, &home, &claude);
     let tools = a.tools.clone().unwrap_or_else(|| scope::detect(&root, &homes));
     let sc = scope::build(root.clone(), homes, user, tools);
     let report = check(&root, &sc, today);
@@ -457,9 +507,11 @@ fn main() -> ExitCode {
     }
     if a.cmd == Cmd::Report {
         return match write_report(&a, &report, &sc) {
-            Ok((p, score, broken, rules)) => {
-                println!("Report written: {}", p.display());
-                println!("Score: {}/100. Broken references: {}. Rule problems: {}.", score, broken, rules);
+            Ok(w) => {
+                println!("Report written: {}", w.path.display());
+                println!("Read {} of {} files.", w.read, w.total);
+                println!("Counted score: {}/100. Findings: {}.", report.score, report.findings.len());
+                println!("Rule problems found by reading, not in the score: {}.", w.rules);
                 ExitCode::SUCCESS
             }
             Err(e) => {

@@ -15,9 +15,9 @@ It checks every tool it finds: a tool counts when its folder is on your PC (`~/.
 
 | tool | instruction files | rules, skills | settings and hooks | recent sessions |
 |---|---|---|---|---|
-| Claude Code | `CLAUDE.md`, `CLAUDE.local.md`, `~/.claude/CLAUDE.md` | `.claude/rules`, agents, commands, skills; auto memory | `.claude/settings*.json`, `~/.claude/settings.json` | `~/.claude/projects/<project>/*.jsonl` |
-| Codex | `AGENTS.md`, `AGENTS.override.md`, fallback names from `config.toml`, `~/.codex/AGENTS.md` | `.agents/skills`, `~/.agents/skills` | `.codex/config.toml`, `.codex/hooks.json`, `~/.codex/config.toml`, `~/.codex/hooks.json` | `~/.codex/sessions/**/rollout-*.jsonl` for this folder |
-| Gemini CLI | `GEMINI.md` (or the names in `context.fileName`), `~/.gemini/GEMINI.md` | `.gemini/skills`, `.agents/skills`, `~/.gemini/skills` | `.gemini/settings.json`, `~/.gemini/settings.json` | `~/.gemini/tmp/<project>/chats/*.jsonl` |
+| Claude Code | `CLAUDE.md`, `CLAUDE.local.md`, the same files in the folders above, `AGENTS.md` when there is no such `CLAUDE.md`, `~/.claude/CLAUDE.md` | `.claude/rules`, agents, commands, skills; auto memory | `.claude/settings*.json`, `~/.claude/settings.json` | `~/.claude/projects/<project>/*.jsonl` |
+| Codex | `AGENTS.md`, `AGENTS.override.md`, fallback names from `config.toml`, from the Git root down to the project, `~/.codex/AGENTS.md` | `.agents/skills`, `~/.agents/skills` | `.codex/config.toml`, `.codex/hooks.json`, `~/.codex/config.toml`, `~/.codex/hooks.json` | `~/.codex/sessions/**/rollout-*.jsonl` for this folder |
+| Gemini CLI | `GEMINI.md` (or the names in `context.fileName`), also in the folders above up to the Git root, `~/.gemini/GEMINI.md` | `.gemini/skills`, `.agents/skills`, `~/.gemini/skills` | `.gemini/settings.json`, `~/.gemini/settings.json` | `~/.gemini/tmp/<project>/chats/*.jsonl` |
 | Antigravity | `AGENTS.md`, `GEMINI.md`, `.agents/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.gemini/config/AGENTS.md` | `.agents/rules`, `.agent/rules`, `~/.gemini/config/rules`, skills | `.agents/hooks.json`, `~/.gemini/config/hooks.json` | Antigravity CLI conversations for this folder |
 
 It also reads `TODO.md`, `TASKS.md`, `STATUS.md` and `ROADMAP.md` in the project. Global agents, commands and skills are read only if you ask for your whole setup.
@@ -33,12 +33,12 @@ It also reads `TODO.md`, `TASKS.md`, `STATUS.md` and `ROADMAP.md` in the project
 
 ## What you get
 
-One HTML page, opened in your browser (saved by default in `~/.context-health/<project>-<date>.html`). It has tabs:
+One HTML page, opened in your browser (saved by default in `~/.context-health/<project>-<date>.html`). At the top it says how many of your files the agent read ("Read N of M files") and names the ones it did not read.
 
-- **Scores**: a total score and a score for each item (references; hooks, settings and format; duplicates and differing copies; overdue tasks; contradicting rules; unneeded rules), and the files read at the start of every session with their size.
-- **Broken references**: each finding with its file and line, and your agent's note. If you use more than one tool, each row shows the tool.
+- **Scores**: a total score of what the program counted and a score for each item (references; hooks, settings and format; duplicates and differing copies; overdue tasks), the number of contradicting, duplicated and unneeded rules your agent found by reading (not in the score), and the files read at the start of every session with their size. If you let the agent run Claude Code's `/context`, it also shows the tokens each part takes at the start and how many skills are listed without their description.
+- **Findings**: each problem the program found, with its file and line and your agent's note, and old records (paths on lines that say something was removed or moved, or on finished tasks). If you use more than one tool, each row shows the tool.
 - **Rules**: contradicting, duplicated and unneeded rules, where they are, and how to fix them.
-- **How you use your agents**: numbers from recent sessions (messages, tool calls, interrupts, sessions by tool) and what your agent noticed.
+- **How you use your agents**: numbers from recent sessions (messages you wrote, tool calls, interrupts, sessions by tool) and what your agent noticed.
 - **What to improve**: a list, most important first.
 - **Prompt to paste**: a prompt with a copy button. Paste it into your agent to make the fixes one by one, with your OK.
 
@@ -60,7 +60,7 @@ Run the program alone for the counted findings only. Output for a small demo pro
 
 ```
 > context-health.exe --today 2026-06-15
-context-health 0.3.0  C:\work\my-app
+context-health 0.4.0  C:\work\my-app
 Tools: Claude Code
 Checked 1 rule files, 0 memory files, 1 task files, 1 settings files (2 hook commands). Date 2026-06-15.
 Memory folder: none found for this project
@@ -84,7 +84,7 @@ Findings (5):
   [overdue] TODO.md:1  open task is past its due date 2026-06-01
       ignore key: overdue|TODO.md|2026-06-01
 
-Not checked: whether hooks run correctly (only that their files exist); contradictions in meaning between rules; plugins, extensions, MCP servers and enterprise policy files; Codex memories, Gemini private memory and Antigravity knowledge items (state the tools generate); Antigravity App and IDE conversations (only the CLI's are read); whether a path that is only named (not linked) is meant to exist yet.
+Not checked: whether hooks run correctly (only that their files exist); contradictions in meaning between rules; plugins, extensions, MCP servers and enterprise policy files; Codex memories, Gemini private memory and Antigravity knowledge items (state the tools generate); Antigravity App and IDE conversations (only the CLI's are read); whether a path that is only named (not linked) is meant to exist yet; whether the agent really read the files it lists as read.
 ```
 
 Each finding shows an `ignore key`. Put that line in `.context-health-ignore` in the project root to hide it.
@@ -172,6 +172,7 @@ To rebuild `bin\context-health.exe` from source for a release, install Rust and 
 context-health.exe [PROJECT_DIR] [options]            check and print the counted findings
 context-health.exe prepare [PROJECT_DIR] [options]    findings, the files to read and a digest of recent sessions (for the agent)
 context-health.exe report [PROJECT_DIR] [options]     write the HTML report
+context-health.exe --group FOLDER [options]           check every project below FOLDER and print one table
 ```
 
 - `--tool LIST` chooses the tools: a comma-separated list of `claude`, `codex`, `gemini`, `antigravity`, or `auto` (the default).
@@ -181,6 +182,8 @@ context-health.exe report [PROJECT_DIR] [options]     write the HTML report
 - `--today` sets the date for overdue tasks. The default is today's date on this PC.
 - `--sessions N` reads the last N sessions (default 10).
 - `--analysis FILE` is the JSON file the agent writes for `report`. Without it, the page shows only what the program counted.
+- `--context FILE` is the text that Claude Code's `/context` prints, for `report`. Without it, that part is left out.
+- `--group FOLDER` checks each project below the folder (a folder with `.git` or agent files, down to 4 levels), also those that the outer `.gitignore` hides. `--json` works here too.
 - `--out FILE` and `--lang en|ko` set where the page is written and the language of its labels.
 - `--home DIR`, `--claude-dir DIR` and `--codex-home DIR` point to other folders than your own (by default `USERPROFILE`, `CLAUDE_CONFIG_DIR` or `~/.claude`, and `CODEX_HOME` or `~/.codex`).
 
@@ -191,10 +194,20 @@ Exit code 0 means the program ran (whatever the score). Exit code 2 means bad ar
 A path is counted only when the tool is fairly sure it should exist:
 
 - markdown links and `@imports` are resolved the way Claude Code and markdown resolve them, so a missing target is counted;
-- a path in backticks is counted when it is absolute, or when its parent folder exists but the file does not;
-- it is skipped when it matches `.gitignore`, matches the end of a real file path elsewhere in the project, contains placeholders (`<name>`, `*`, `YYYY`), is a URL, sits in a fenced code block, or is on a line that says the file was removed, renamed, moved, or is created later;
-- missing folders and dotfiles directly in your home folder (such as `~/.env`) are listed as "could not judge", not counted;
-- a `CLAUDE.md` and `AGENTS.md` with the same content in the same folder are treated as an intended mirror.
+- an absolute path (`C:\...`, `~/...`), file or folder, is checked on every line, in backticks or not, and counted when a folder above it exists (the top of a drive and your home folder do not count as such a folder);
+- a relative path in backticks is counted when its parent folder exists but the file does not;
+- a missing path on a line that says something was removed, renamed or moved, or on a finished task (`[x]`), is listed as an old record, not counted;
+- a relative path is skipped when it matches `.gitignore`, matches the end of a real file path elsewhere in the project, contains placeholders (`<name>`, `*`, `YYYY`), is a URL, sits in a fenced code block, or is on a line that says the file is created later;
+- missing relative folders, dotfiles directly in your home folder (such as `~/.env`) and absolute paths in fenced code blocks are listed as "could not judge", not counted;
+- a `CLAUDE.md` and `AGENTS.md` with the same content in the same folder are treated as an intended mirror;
+- a file that is reached by two paths (a linked folder) is counted once;
+- a date with `까지` is not a due date when the words after it say that the thing is done (`6/3까지 완성함`).
+
+In the session numbers, messages from hooks, background tasks, schedules, other sessions, chat channels and `claude -p` scripts are not counted as yours. A text that starts the same way three or more times is also taken as automatic and shown separately. A schedule that types a different text each time cannot be told from you.
+
+## Changed in 0.4.0
+
+Scores can differ from 0.3.0. They can go down because absolute paths and missing folders that 0.3.0 passed over are now counted, `6/10까지` style due dates are read, a `MEMORY.md` that is too long is reported, and instruction files in the folders above the project are checked too. They can go up because rules your agent found by reading are now shown next to the score instead of taking points from it, and a linked file is counted once.
 
 ## Not checked
 

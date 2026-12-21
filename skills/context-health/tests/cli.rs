@@ -18,6 +18,8 @@ fn fx() -> Fx {
     let claude = home.join(".claude");
     fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&claude).unwrap();
+    let real = std::env::var("USERPROFILE").unwrap_or_default().replace('\\', "/");
+    fs::write(claude.join("settings.local.json"), serde_json::json!({"claudeMdExcludes": [format!("{real}/.claude/**")]}).to_string()).unwrap();
     Fx { _tmp: tmp, root, home, claude }
 }
 
@@ -107,7 +109,7 @@ fn backtick_paths() {
          Tail match `widgets/button.tsx`.\n\
          Ignored output `out/report.json`.\n\
          Absolute `{}`.\n\
-         Placeholder `src/<name>.rs` and `logs/YYYY-MM-DD.md` and `src/*.rs`.\n\
+         Placeholder `src/NNN-name.rs`, `src/<name>.rs` and `logs/YYYY-MM-DD.md` and `src/*.rs`.\n\
          Web `https://example.com/x.json` and mime `text/html`.\n\
          Command `python src/run.py --fast`.\n\
          The file `src/removed.rs` was removed last week.\n\
@@ -473,10 +475,10 @@ fn report_writes_one_page_with_analysis() {
     assert!(html.contains("~\\.claude\\CLAUDE.md:1"));
     assert!(!html.contains("http://") && !html.contains("https://"), "the page must not load anything from the internet");
     assert!(!html.contains(&home) && !html.contains("someone@example.com") && !html.contains("sk-abcdefghijklmnopqrstuvwxyz123456"));
-    assert!(html.contains(r#"<td class="num">2</td><td class="num">1</td><td class="num">1</td><td class="num">10</td><td class="num">90</td>"#) || html.contains("data-w=\"80\""));
+    assert!(html.contains("<td>Contradicting rules</td><td class=\"num\">1</td></tr>") && html.contains("<td>Unneeded or outdated rules</td><td class=\"num\">1</td></tr>"));
     let v = run(&f, &[]);
     assert_eq!(v["score"], 99);
-    assert!(html.contains("data-count=\"95\""), "score should be 100 - 1 link - 3 contradiction - 1 unneeded = 95");
+    assert!(html.contains("data-count=\"99\"") && !html.contains("data-count=\"95\""), "the score holds only what the program counted: 100 - 1 link");
 }
 
 #[test]
@@ -488,6 +490,7 @@ fn report_in_korean_without_analysis() {
     assert!(out.status.success());
     let html = fs::read_to_string(&page).unwrap();
     assert!(html.contains("링크 대상 파일이 없습니다: docs/gone.md"));
+    assert!(html.contains("찾은 문제") && !html.contains("깨진 참조"), "the count holds every finding, not only broken references");
     assert!(html.contains("에이전트가 이 부분을 분석하지 않았습니다."));
     assert!(html.contains("lang=\"ko\""));
 }
@@ -656,4 +659,390 @@ fn report_shows_tool_column_only_for_many_tools() {
     assert!(cmd(&f, &["report", "--tool", "claude,codex", "--out", two.to_str().unwrap()]).status.success());
     let html = fs::read_to_string(&two).unwrap();
     assert!(html.contains("<th><button>Tool</button></th>") && html.contains("<td>Claude Code</td>"));
+}
+
+#[test]
+fn absolute_paths_are_checked_on_every_line() {
+    let f = fx();
+    let base = f.root.join("store");
+    fs::create_dir_all(base.join("My Docs")).unwrap();
+    put(&base.join("tool.exe"), "x");
+    let b = base.display().to_string();
+    let fwd = b.replace('\\', "/");
+    put(
+        &f.root.join("CLAUDE.md"),
+        &format!(
+            "결과는 `{b}\\made.json`에 저장한다.\n\n\
+             Reports are written to {b}\\out.txt every day.\n\n\
+             The folder `{b}\\nodir` holds notes.\n\n\
+             Slash form {fwd}/plain-gone/deep is here.\n\n\
+             Run `python {b}\\run.py --fast` first.\n\n\
+             자료는 {b}\\My Docs에 있고 도구는 `{b}\\tool.exe --x 1`이다.\n\n\
+             This tool is used to read `{b}\\used.md`.\n\n\
+             Placeholder `{b}\\<name>\\x.md` and {b}\\*.md.\n"
+        ),
+    );
+    let v = run(&f, &["--tool", "claude"]);
+    let want: Vec<String> = ["\\made.json", "\\out.txt", "\\nodir", "", "\\run.py", "\\used.md"].iter().map(|t| if t.is_empty() { format!("{fwd}/plain-gone/deep") } else { format!("{b}{t}") }).collect();
+    assert_eq!(targets(&v, "findings", "path"), want);
+    assert!(targets(&v, "unclear", "path").is_empty(), "{}", v["unclear"]);
+}
+
+#[test]
+fn removed_paths_are_old_records() {
+    let f = fx();
+    let base = f.root.join("store");
+    fs::create_dir_all(&base).unwrap();
+    let b = base.display().to_string();
+    put(
+        &f.root.join("CLAUDE.md"),
+        &format!("`{b}\\old-dir` was deleted last week.\n\n옛 자리 {b}\\before.md 에서 옮겼다.\n\n- Item one was removed\n- Read `{b}\\now.md` first\n\n`{b}\\both.md` was removed.\n\nOpen `{b}\\both.md` now.\n"),
+    );
+    let v = run(&f, &["--tool", "claude"]);
+    assert_eq!(targets(&v, "old_records", "path"), vec![format!("{b}\\old-dir"), format!("{b}\\before.md")]);
+    assert_eq!(targets(&v, "findings", "path"), vec![format!("{b}\\now.md"), format!("{b}\\both.md")]);
+    assert_eq!(v["score"], 98);
+}
+
+#[test]
+fn links_and_imports_are_checked_on_lines_with_common_words() {
+    let f = fx();
+    put(&f.root.join("CLAUDE.md"), "- [Notes](gone.md) — 결과를 저장하고 생성하는 법\n\n@docs/none.md is created by hand\n");
+    let v = run(&f, &["--tool", "claude"]);
+    assert_eq!(targets(&v, "findings", "link"), vec!["gone.md"]);
+    assert_eq!(targets(&v, "findings", "import"), vec!["@docs/none.md"]);
+}
+
+#[test]
+fn absolute_paths_in_code_blocks_are_unclear() {
+    let f = fx();
+    fs::create_dir_all(f.root.join("store")).unwrap();
+    let p = f.root.join("store").join("fenced.py").display().to_string();
+    put(&f.root.join("CLAUDE.md"), &format!("```\npython {p} --go\n```\n"));
+    let v = run(&f, &["--tool", "claude"]);
+    assert_eq!(targets(&v, "unclear", "path"), vec![p]);
+    assert_eq!(v["score"], 100);
+}
+
+#[test]
+fn report_says_how_many_files_were_read() {
+    let f = fx();
+    put(&f.root.join("CLAUDE.md"), "Rule one.\n");
+    put(&f.root.join("sub/CLAUDE.md"), "Rule two.\n");
+    put(&f.root.join(".claude/rules/a.md"), "Rule three.\n");
+    let dir = f.root.parent().unwrap().to_path_buf();
+    let page = |read: Value, name: &str| {
+        let a = dir.join("a.json");
+        let rules = serde_json::json!([{"kind": "contradiction", "title": "t", "places": ["CLAUDE.md:1"], "detail": "d", "fix": "f"}]);
+        fs::write(&a, serde_json::json!({"read": read, "summary": "ok", "rules": rules}).to_string()).unwrap();
+        let out = dir.join(name);
+        let run = cmd(&f, &["report", "--tool", "claude", "--lang", "ko", "--analysis", a.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+        assert!(run.status.success());
+        (fs::read_to_string(out).unwrap(), String::from_utf8_lossy(&run.stdout).to_string())
+    };
+    let full = f.root.join("sub").join("CLAUDE.md").display().to_string();
+    let (html, text) = page(serde_json::json!(["CLAUDE.md", full, "not/in/list.md"]), "part.html");
+    let at = html.find("읽음 2 / 전체 3").expect("read line");
+    assert!(at < html.find("<h1").unwrap(), "the read line is above the title");
+    assert!(html.contains("읽지 않은 파일: <code>.claude/rules/a.md</code>"));
+    assert!(html.contains("data-count=\"100\""), "a rule found by reading does not change the counted score");
+    assert!(text.contains("Read 2 of 3 files.") && text.contains("Counted score: 100/100") && text.contains("not in the score: 1"), "{}", text);
+    let (html, _) = page(serde_json::json!(["CLAUDE.md", "sub/CLAUDE.md", ".claude\\rules\\a.md"]), "all.html");
+    assert!(html.contains("읽음 3 / 전체 3") && !html.contains("읽지 않은 파일:"));
+}
+
+fn claude_log(f: &Fx, name: &str, lines: &[String]) {
+    let enc: String = f.root.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    put(&f.claude.join("projects").join(enc).join(name), &(lines.join("\n") + "\n"));
+}
+
+fn queued(ts: &str, mode: &str, origin: &str, text: &str) -> String {
+    format!(r#"{{"type":"attachment","timestamp":"{ts}","attachment":{{"type":"queued_command","commandMode":"{mode}","origin":{{"kind":"{origin}"}},"prompt":"{text}"}}}}"#)
+}
+
+fn digest(f: &Fx) -> String {
+    String::from_utf8_lossy(&cmd(f, &["prepare", "--tool", "claude"]).stdout).to_string()
+}
+
+#[test]
+fn messages_sent_while_working_are_counted_and_notices_are_not() {
+    let f = fx();
+    let ts = "2026-06-10T01:00:00Z";
+    let notice = |n: usize| session_line("user", ts, &format!("automatic text number {n} that starts with the same words every time"));
+    claude_log(
+        &f,
+        "s.jsonl",
+        &[
+            session_line("user", ts, "start the work"),
+            queued(ts, "prompt", "human", "also change the title"),
+            queued(ts, "task-notification", "task-notification", "<task-notification>done</task-notification>"),
+            queued(ts, "prompt", "peer", "text from another session"),
+            format!(r#"{{"type":"user","timestamp":"{ts}","origin":{{"kind":"task-notification"}},"message":{{"role":"user","content":"scheduled check says hello"}}}}"#),
+            session_line("user", ts, "[Image #1] sample words after a picture"),
+            session_line("user", ts, "[Image: source: x.png]"),
+            notice(5),
+            notice(15),
+            notice(120),
+        ],
+    );
+    claude_log(&f, "script.jsonl", &[format!(r#"{{"type":"user","entrypoint":"sdk-cli","timestamp":"{ts}","message":{{"role":"user","content":"run by a script"}}}}"#)]);
+    let text = digest(&f);
+    assert!(text.contains("== Recent sessions (1) =="), "{}", text);
+    assert!(text.contains("3 user messages") && text.contains("6 automatic messages left out"), "{}", text);
+    assert!(text.contains("> also change the title") && text.contains("> [Image #1] sample words after a picture"), "{}", text);
+    assert!(!text.contains("text from another session") && !text.contains("scheduled check") && !text.contains("run by a script"), "{}", text);
+    assert!(text.contains("counted as automatic (3 times here): automatic text number 5"), "{}", text);
+}
+
+#[test]
+fn long_sessions_show_the_first_and_the_latest_messages() {
+    let f = fx();
+    let lines: Vec<String> = (1..=60).map(|i| session_line("user", "2026-06-10T01:00:00Z", &format!("msg-{i}-end"))).collect();
+    claude_log(&f, "s.jsonl", &lines);
+    let text = digest(&f);
+    assert!(text.contains("msg-1-end") && text.contains("msg-10-end") && text.contains("msg-31-end") && text.contains("msg-60-end"), "{}", text);
+    assert!(!text.contains("msg-11-end") && !text.contains("msg-30-end") && text.contains("(20 messages in the middle not shown)"), "{}", text);
+}
+
+#[test]
+fn linked_folders_are_counted_once() {
+    let f = fx();
+    let body = "---\nname: s\ndescription: x\n---\n[a](gone.md)\n".to_string() + &"same skill body that is long enough to be compared as a whole file. ".repeat(5);
+    put(&f.root.join("CLAUDE.md"), "ok\n");
+    put(&f.root.join(".agents/skills/s/SKILL.md"), &body);
+    fs::create_dir_all(f.root.join(".claude")).unwrap();
+    let made = Command::new("cmd").args(["/C", "mklink", "/J"]).arg(f.root.join(".claude").join("skills")).arg(f.root.join(".agents").join("skills")).output().unwrap();
+    assert!(made.status.success());
+    let one = run(&f, &["--tool", "claude"]);
+    let all = run(&f, &["--tool", "claude,codex,gemini"]);
+    assert_eq!(targets(&all, "findings", "link"), vec!["gone.md"]);
+    assert!(targets(&all, "findings", "duplicate").is_empty(), "{}", all["findings"]);
+    assert_eq!(one["score"], all["score"]);
+    assert_eq!(all["scanned"]["rules"], 2);
+}
+
+#[test]
+fn short_due_dates() {
+    let f = fx();
+    put(
+        &f.root.join("TODO.md"),
+        "- [ ] a 6/14까지\n- [ ] b 6/15까지\n- [ ] c 6/1(월) 18:00까지\n- [ ] d 기한: 5/30\n- [ ] e 1/5까지\n- [ ] f 12/20까지\n- [ ] g 5월 2일까지\n- [ ] h 2027/1/2까지\n- [ ] i 6/1 회의 정리\n- [x] j 6/1까지\n- [ ] k src/6/1까지\n",
+    );
+    let v = run(&f, &[]);
+    assert_eq!(targets(&v, "findings", "overdue"), vec!["2026-06-14", "2026-06-01", "2026-05-30", "2026-01-05", "2026-05-02"]);
+    let jan = json_of(Path::new(env!("CARGO_BIN_EXE_context-health")), &f, &["--today", "2027-01-03"]);
+    assert!(has(&jan, "findings", "overdue", "2026-12-20") && !has(&jan, "findings", "overdue", "2027-01-05"));
+}
+
+#[test]
+fn memory_index_that_is_cut_off() {
+    let f = fx();
+    let enc: String = f.root.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let index = f.claude.join("projects").join(enc).join("memory").join("MEMORY.md");
+    let size = |text: &str| {
+        put(&index, text);
+        targets(&run(&f, &[]), "findings", "size")
+    };
+    assert!(size(&"가나다라마바사아자차\n".repeat(150)).is_empty());
+    assert!(size(&format!("{}\n", "가".repeat(24_000))).is_empty(), "the limit is in characters, not bytes");
+    assert_eq!(size(&format!("{}\n", "a".repeat(26_000))), vec!["memory"]);
+    assert_eq!(size(&"- line\n".repeat(201)), vec!["memory"]);
+}
+
+#[test]
+fn long_summary_is_cut_in_the_title() {
+    let f = fx();
+    put(&f.root.join("CLAUDE.md"), "x\n");
+    let long = "Many `rules` need work today. ".repeat(12);
+    let a = f.root.parent().unwrap().join("a.json");
+    fs::write(&a, serde_json::json!({"summary": long}).to_string()).unwrap();
+    let page = f.root.parent().unwrap().join("t.html");
+    assert!(cmd(&f, &["report", "--analysis", a.to_str().unwrap(), "--out", page.to_str().unwrap()]).status.success());
+    let html = fs::read_to_string(&page).unwrap();
+    let h1 = html.split("<h1").nth(1).unwrap().split("</h1>").next().unwrap().split('>').nth(1).unwrap();
+    assert!(h1.chars().count() <= 80 && h1.ends_with('…'), "{}", h1);
+    assert!(html.matches("need work today").count() >= 12, "the whole summary is still on the page");
+}
+
+#[test]
+fn skill_text_has_the_three_contradiction_questions() {
+    let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("SKILL.md")).unwrap();
+    for want in ["Does the same session read both lines?", "did you open it and see what it really does?", "Which line is the later decision?", "\"read\": ["] {
+        assert!(text.contains(want), "missing {}", want);
+    }
+}
+
+#[test]
+fn until_a_date_that_is_already_done_is_not_a_due_date() {
+    let f = fx();
+    put(
+        &f.root.join("TODO.md"),
+        "- [ ] 별 그림: 6/3까지 완성함\n- [ ] 6/4까지 모은 조개 씻기\n- [ ] 둥근 달 6/5까지 반영\n- [ ] 색: 달 6/5까지 반영(초록), 다음은 해\n- [ ] 2026-06-04까지 확인한 별 옮기기\n\
+         - [ ] 종이 연 6/10까지 접기\n- [ ] 6/9까지 반영하기\n- [ ] 6/8까지 색칠해야 함\n- [ ] 6/7까지 필요한 풀 고르기\n- [ ] 2026-06-06까지 색칠\n",
+    );
+    let v = run(&f, &[]);
+    assert_eq!(targets(&v, "findings", "overdue"), vec!["2026-06-10", "2026-06-09", "2026-06-08", "2026-06-07", "2026-06-06"]);
+}
+
+#[test]
+fn finished_tasks_are_old_records() {
+    let f = fx();
+    fs::create_dir_all(f.root.join("store")).unwrap();
+    let b = f.root.join("store").display().to_string();
+    put(&f.root.join("TODO.md"), &format!("- [x] `{b}\\done.md` 정리\n- [X] [글](gone.md) 쓰기\n- [ ] `{b}\\open.md` 정리\n"));
+    let v = run(&f, &[]);
+    assert_eq!(targets(&v, "old_records", "path"), vec![format!("{b}\\done.md")]);
+    assert_eq!(targets(&v, "old_records", "link"), vec!["gone.md"]);
+    assert_eq!(targets(&v, "findings", "path"), vec![format!("{b}\\open.md")]);
+}
+
+#[test]
+fn particles_are_not_part_of_a_missing_path() {
+    let f = fx();
+    fs::create_dir_all(f.root.join("store")).unwrap();
+    let b = f.root.join("store").display().to_string();
+    put(&f.root.join("CLAUDE.md"), &format!("옛 자리는 C:\\Windows\\옛폴더는 지웠다\n\n지금은 {b}\\새폴더가 맞다.\n\n기록은 {b}\\기록장은 여기.\n\n이름은 {b}\\회의 이다.\n\n자료는 {b}\\old에서 읽는다.\n"));
+    let v = run(&f, &["--tool", "claude"]);
+    assert_eq!(targets(&v, "old_records", "path"), vec!["C:\\Windows\\옛폴더"]);
+    assert_eq!(targets(&v, "findings", "path"), vec![format!("{b}\\새폴더"), format!("{b}\\기록장"), format!("{b}\\회의"), format!("{b}\\old")]);
+}
+
+#[test]
+fn instruction_files_in_the_folders_above() {
+    let f = fx();
+    let top = f.root.join("team");
+    let low = top.join("app");
+    fs::create_dir_all(&low).unwrap();
+    fs::create_dir_all(top.join(".git")).unwrap();
+    put(&f.root.join("CLAUDE.md"), "Top rule.\n[a](above-gone.md)\n");
+    put(&f.root.join("AGENTS.md"), "above the git root\n");
+    put(&f.root.join("GEMINI.md"), "above the git root\n");
+    put(&top.join("CLAUDE.md"), "skip me\n");
+    put(&top.join("AGENTS.md"), "team codex\n");
+    put(&top.join("GEMINI.md"), "team gemini\n");
+    put(&top.join(".claude/rules/r.md"), "team rule\n");
+    put(&low.join("CLAUDE.md"), "app\n");
+    put(&f.claude.join("settings.json"), r#"{"claudeMdExcludes":["**/team/CLAUDE.md"]}"#);
+    let deep = Fx { _tmp: tempfile::tempdir().unwrap(), root: low, home: f.home.clone(), claude: f.claude.clone() };
+    let v = run(&deep, &["--tool", "claude,codex,gemini"]);
+    assert!(has(&v, "findings", "link", "above-gone.md"), "{}", v);
+    assert!(v["findings"].as_array().unwrap().iter().any(|x| x["file"] == "../../CLAUDE.md"), "{}", v);
+    let text = String::from_utf8_lossy(&cmd(&deep, &["prepare", "--tool", "claude,codex,gemini"]).stdout).to_string();
+    for want in ["[Claude Code] ../../CLAUDE.md", "[Claude Code] ../.claude/rules/r.md", "[Codex] ../AGENTS.md", "[Gemini CLI] ../GEMINI.md", "[Claude Code] CLAUDE.md"] {
+        assert!(text.contains(&format!("start   {}", want)), "missing {}: {}", want, text);
+    }
+    for not in ["] ../CLAUDE.md", "] ../../AGENTS.md", "] ../../GEMINI.md"] {
+        assert!(!text.contains(not), "{}: {}", not, text);
+    }
+}
+
+#[test]
+fn another_claude_folder_above_the_project_is_read() {
+    let f = fx();
+    let low = f.home.join("work").join("app");
+    put(&low.join("CLAUDE.md"), "app\n");
+    put(&f.claude.join("CLAUDE.md"), "[a](home-gone.md)\n");
+    put(&f.claude.join("rules/r.md"), "rule\n");
+    fs::create_dir_all(f.claude.join("projects")).unwrap();
+    let list = |config: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_context-health")).arg(&low).args(["--json", "--tool", "claude", "--home"]).arg(&f.home).arg("--claude-dir").arg(config).output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(list(&f.claude)["scanned"]["rules"], 1, "the config folder itself is read only with --user");
+    let other = f.home.join("other-config");
+    put(&other.join("settings.json"), &fs::read_to_string(f.claude.join("settings.local.json")).unwrap());
+    let v = list(&other);
+    assert_eq!(v["scanned"]["rules"], 3);
+    assert!(has(&v, "findings", "link", "home-gone.md"));
+}
+
+const CONTEXT: &str = "## Context Usage\n\n**Model:** some-model  \n**Tokens:** 50k / 200k (25%)\n\n### Estimated usage by category\n\n| Category | Tokens | Percentage |\n|----------|--------|------------|\n| System prompt | 5k | 2.5% |\n| MCP tools (deferred) | 7k | 3.5% |\n| Memory files | 10k | 5.0% |\n| Free space | 150k | 75.0% |\n\n### Memory Files\n\n| Type | Path | Tokens |\n|------|------|--------|\n| Project | C:\\x\\CLAUDE.md | 1k |\n\n### Skills\n\n| Skill | Source | Tokens |\n|-------|--------|--------|\n| long-one | User | < 20 |\n| short-one | Project | < 20 |\n| kept-one | User | ~100 |\n| elsewhere | Plugin | < 20 |\n";
+
+#[test]
+fn context_file_is_shown_in_the_report() {
+    let f = fx();
+    let skill = |name: &str, text: &str| format!("---\nname: {name}\ndescription: {text}\n---\nx\n");
+    put(&f.root.join("CLAUDE.md"), "x\n");
+    put(&f.claude.join("skills/long_one/SKILL.md"), &skill("long-one", &">-\n  many words here ".repeat(1).trim_end().to_string().replace("many words here", &"many words here ".repeat(12))));
+    put(&f.root.join(".claude/skills/short-one/SKILL.md"), &skill("short-one", "Short text."));
+    put(&f.claude.join("skills/kept-one/SKILL.md"), &skill("kept-one", &"many words here ".repeat(12)));
+    let dir = f.root.parent().unwrap().to_path_buf();
+    let page = |bytes: Option<Vec<u8>>, name: &str| {
+        let out = dir.join(name);
+        let ctx = dir.join("context.txt");
+        let mut args = vec!["report", "--tool", "claude", "--lang", "ko", "--out", out.to_str().unwrap()];
+        if let Some(b) = bytes {
+            fs::write(&ctx, b).unwrap();
+            args.extend(["--context", ctx.to_str().unwrap()]);
+        }
+        let run = cmd(&f, &args);
+        assert!(run.status.success());
+        (fs::read_to_string(&out).unwrap(), String::from_utf8_lossy(&run.stdout).to_string())
+    };
+    let (html, _) = page(Some(CONTEXT.as_bytes().to_vec()), "a.html");
+    assert!(html.contains("50k / 200k (25%)") && html.contains("<tr><td>Memory files</td><td class=\"num\">10k</td><td class=\"num\">5.0%</td></tr>"));
+    assert!(!html.contains("Free space"));
+    assert!(html.contains("목록에 있는 스킬 4개. 자리가 모자라 설명이 빠진 스킬 적어도 1개.") && html.contains("스킬이 1개 더 있으나"));
+    let wide: Vec<u8> = [0xFF, 0xFE].into_iter().chain(CONTEXT.encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+    assert!(page(Some(wide), "b.html").0.contains("50k / 200k (25%)"));
+    let (html, said) = page(Some(b"I cannot find that file.".to_vec()), "c.html");
+    assert!(!html.contains("세션이 시작할 때 차지하는 양") && said.contains("was not used") && said.contains("Counted score"));
+    assert!(!page(None, "d.html").0.contains("세션이 시작할 때 차지하는 양"));
+}
+
+#[test]
+fn group_checks_every_project_like_single_runs() {
+    let f = fx();
+    put(&f.root.join(".gitignore"), "/one/\n/two/\n");
+    put(&f.root.join("CLAUDE.md"), "top\n");
+    fs::create_dir_all(f.root.join(".git")).unwrap();
+    fs::create_dir_all(f.root.join("one/.git")).unwrap();
+    put(&f.root.join("one/CLAUDE.md"), "[a](gone.md)\n");
+    put(&f.root.join("one/docs/CLAUDE.md"), "part of one\n");
+    put(&f.root.join("two/AGENTS.md"), "x\n");
+    fs::create_dir_all(f.root.join("two/repo/.git")).unwrap();
+    fs::create_dir_all(f.root.join("plain")).unwrap();
+    put(&f.root.join("node_modules/p/CLAUDE.md"), "no\n");
+    let bin = env!("CARGO_BIN_EXE_context-health");
+    let base = |c: &mut Command| {
+        c.env_remove("CODEX_HOME").args(["--json", "--today", "2026-06-15", "--home"]).arg(&f.home).arg("--claude-dir").arg(&f.claude);
+    };
+    let mut c = Command::new(bin);
+    base(c.arg("--group").arg(&f.root));
+    let v: Value = serde_json::from_slice(&c.output().unwrap().stdout).unwrap();
+    let rows = v["projects"].as_array().unwrap();
+    let names: Vec<&str> = rows.iter().map(|r| r["folder"].as_str().unwrap()).collect();
+    assert_eq!(names, vec![".", "one", "two", "two/repo"]);
+    for r in rows {
+        let mut c = Command::new(bin);
+        base(c.arg(f.root.join(r["folder"].as_str().unwrap())));
+        let one: Value = serde_json::from_slice(&c.output().unwrap().stdout).unwrap();
+        assert_eq!(r["score"], one["score"]);
+        assert_eq!(r["findings"], one["findings"].as_array().unwrap().len());
+        assert_eq!(r["old_records"], one["old_records"].as_array().unwrap().len());
+        assert_eq!(r["files_to_read"], one["scanned"]["files_to_read"]);
+    }
+    assert_eq!(rows[1]["score"], 99);
+    assert_eq!(Command::new(bin).args(["prepare", "--group", "."]).output().unwrap().status.code(), Some(2));
+}
+
+#[test]
+fn claude_reads_agents_md_when_there_is_no_claude_md() {
+    let f = fx();
+    let low = f.root.join("app");
+    put(&f.root.join("AGENTS.md"), "above\n");
+    put(&low.join("AGENTS.md"), "@gone.md\n");
+    put(&low.join("sub/AGENTS.md"), "sub\n");
+    put(&low.join(".agents/AGENTS.md"), "other tool\n");
+    let deep = Fx { _tmp: tempfile::tempdir().unwrap(), root: low.clone(), home: f.home.clone(), claude: f.claude.clone() };
+    let text = || String::from_utf8_lossy(&cmd(&deep, &["prepare", "--tool", "claude"]).stdout).to_string();
+    let alone = text();
+    assert!(alone.contains("start   [Claude Code] AGENTS.md") && alone.contains("start   [Claude Code] ../AGENTS.md"), "{}", alone);
+    assert!(!alone.contains("start   [Claude Code] sub/AGENTS.md") && !alone.contains("[Claude Code] .agents/AGENTS.md"), "{}", alone);
+    assert_eq!(targets(&run(&deep, &["--tool", "claude"]), "findings", "import"), vec!["@gone.md"]);
+    put(&f.root.join("CLAUDE.local.md"), "mine\n");
+    let stopped = text();
+    assert!(!stopped.contains("[Claude Code] AGENTS.md") && !stopped.contains("start   [] AGENTS.md"), "a CLAUDE.local.md above stops it: {}", stopped);
+    put(&f.claude.join("settings.json"), r#"{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md-and-agents-md"}}}}"#);
+    assert!(text().contains("start   [Claude Code] AGENTS.md"));
 }

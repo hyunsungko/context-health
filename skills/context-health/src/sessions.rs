@@ -11,6 +11,8 @@ pub struct Session {
     pub start: String,
     pub end: String,
     pub messages: Vec<String>,
+    pub automatic: usize,
+    pub repeated: Vec<(String, usize)>,
     pub tools: BTreeMap<String, usize>,
     pub tool_calls: usize,
     pub interrupts: usize,
@@ -20,6 +22,7 @@ pub struct Session {
 pub struct Stats {
     pub sessions: usize,
     pub messages: usize,
+    pub automatic: usize,
     pub tool_calls: usize,
     pub interrupts: usize,
     pub average_message_chars: usize,
@@ -29,15 +32,28 @@ pub struct Stats {
     pub by_tool: Vec<(String, usize)>,
 }
 
-const SKIP_PREFIX: [&str; 17] = [
+const FIRST_SHOWN: usize = 10;
+const LAST_SHOWN: usize = 30;
+const REPEAT_HEAD: usize = 40;
+const REPEAT_TIMES: usize = 3;
+
+const AUTOMATIC_PREFIX: [&str; 7] = [
+    "<task-notification>",
+    "<user-prompt-submit-hook>",
+    "<subagent_notification>",
+    "<cross-session-message",
+    "Another Claude session sent a message:",
+    "<channel ",
+    "Stop hook feedback:",
+];
+
+const SKIP_PREFIX: [&str; 14] = [
     "<system-reminder>",
     "<command-",
     "<local-command",
-    "<task-notification>",
     "<bash-",
-    "[Image",
+    "[Image:",
     "Caveat:",
-    "<user-prompt-submit-hook>",
     "This session is being continued",
     "<environment_context>",
     "# AGENTS.md instructions",
@@ -46,11 +62,10 @@ const SKIP_PREFIX: [&str; 17] = [
     "<image",
     "</image>",
     "<turn_aborted>",
-    "<subagent_notification>",
 ];
 
 fn new(tool: Tool) -> Session {
-    Session { tool, start: String::new(), end: String::new(), messages: Vec::new(), tools: BTreeMap::new(), tool_calls: 0, interrupts: 0 }
+    Session { tool, start: String::new(), end: String::new(), messages: Vec::new(), automatic: 0, repeated: Vec::new(), tools: BTreeMap::new(), tool_calls: 0, interrupts: 0 }
 }
 
 fn stamp(s: &mut Session, ts: Option<&str>) {
@@ -66,8 +81,63 @@ fn add_text(s: &mut Session, t: &str) {
     let t = t.trim();
     if t.starts_with("[Request interrupted by user") {
         s.interrupts += 1;
+    } else if AUTOMATIC_PREFIX.iter().any(|p| t.starts_with(p)) {
+        s.automatic += 1;
     } else if !t.is_empty() && !SKIP_PREFIX.iter().any(|p| t.starts_with(p)) {
         s.messages.push(t.to_string());
+    }
+}
+
+fn add_from(s: &mut Session, origin: &Value, typed: bool, list: &[String]) {
+    let person = typed && origin["kind"].as_str().map(|k| k == "human").unwrap_or(true);
+    if person {
+        list.iter().for_each(|t| add_text(s, t));
+    } else if list.iter().any(|t| !t.trim().is_empty()) {
+        s.automatic += 1;
+    }
+}
+
+fn head(text: &str) -> Option<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    let mut digits = false;
+    for c in flat.chars() {
+        if c.is_ascii_digit() {
+            if !digits {
+                out.push('0');
+            }
+            digits = true;
+        } else {
+            digits = false;
+            out.push(c);
+        }
+        if out.chars().count() == REPEAT_HEAD {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn split_repeated(list: &mut [Session]) {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for h in list.iter().flat_map(|s| s.messages.iter()).filter_map(|m| head(m)) {
+        *seen.entry(h).or_default() += 1;
+    }
+    for s in list {
+        let mut kept = Vec::new();
+        for m in s.messages.drain(..) {
+            if head(&m).and_then(|h| seen.get(&h)).map(|n| *n >= REPEAT_TIMES).unwrap_or(false) {
+                s.automatic += 1;
+                let h = head(&m);
+                match s.repeated.iter_mut().find(|r| head(&r.0) == h) {
+                    Some(r) => r.1 += 1,
+                    None => s.repeated.push((m, 1)),
+                }
+            } else {
+                kept.push(m);
+            }
+        }
+        s.messages = kept;
     }
 }
 
@@ -120,6 +190,13 @@ fn claude(path: &Path) -> Option<Session> {
             continue;
         }
         let kind = j["type"].as_str().unwrap_or("");
+        let queued = &j["attachment"];
+        if kind == "attachment" && queued["type"] == "queued_command" {
+            stamp(&mut s, j["timestamp"].as_str());
+            let typed = queued["commandMode"].as_str().unwrap_or("prompt") == "prompt" && queued["isMeta"] != true;
+            add_from(&mut s, &queued["origin"], typed, &[texts(&queued["prompt"]).join("\n")]);
+            continue;
+        }
         if kind != "user" && kind != "assistant" {
             continue;
         }
@@ -129,10 +206,9 @@ fn claude(path: &Path) -> Option<Session> {
             for name in content.as_array().into_iter().flatten().filter(|i| i["type"] == "tool_use").filter_map(|i| i["name"].as_str()) {
                 call(&mut s, name);
             }
-        } else if j["isMeta"] != true {
-            for t in texts(content) {
-                add_text(&mut s, &t);
-            }
+        } else if j["isMeta"] != true || j["origin"]["kind"].is_string() {
+            let script = j["entrypoint"] == "sdk-cli" && j["origin"]["kind"].is_null();
+            add_from(&mut s, &j["origin"], !script, &texts(content));
         }
     }
     (!s.start.is_empty()).then_some(s)
@@ -257,6 +333,7 @@ pub fn recent(sc: &Scope, limit: usize) -> Vec<Session> {
             }
         }
     }
+    split_repeated(&mut all);
     all
 }
 
@@ -271,6 +348,7 @@ pub fn stats(list: &[Session]) -> Stats {
     let mut chars = 0;
     for s in list {
         st.messages += s.messages.len();
+        st.automatic += s.automatic;
         st.tool_calls += s.tool_calls;
         st.interrupts += s.interrupts;
         chars += s.messages.iter().map(|m| m.chars().count()).sum::<usize>();
@@ -308,7 +386,7 @@ pub fn digest(list: &[Session]) -> String {
             t.iter().take(6).map(|(k, v)| format!("{} {}", k, v)).collect()
         };
         out.push_str(&format!(
-            "Session {} [{}] ({} to {}): {} user messages, {} tool calls ({}), {} interrupts\n",
+            "Session {} [{}] ({} to {}): {} user messages, {} tool calls ({}), {} interrupts, {} automatic messages left out\n",
             i + 1,
             s.tool.label(),
             s.start.chars().take(16).collect::<String>(),
@@ -316,13 +394,20 @@ pub fn digest(list: &[Session]) -> String {
             s.messages.len(),
             s.tool_calls,
             tools.join(", "),
-            s.interrupts
+            s.interrupts,
+            s.automatic
         ));
-        for m in s.messages.iter().take(40) {
-            out.push_str(&format!("  > {}\n", clip(m, 280)));
+        let hidden = s.messages.len().saturating_sub(FIRST_SHOWN + LAST_SHOWN);
+        for (i, m) in s.messages.iter().enumerate() {
+            if hidden > 0 && i == FIRST_SHOWN {
+                out.push_str(&format!("  ({} messages in the middle not shown)\n", hidden));
+            }
+            if hidden == 0 || i < FIRST_SHOWN || i >= FIRST_SHOWN + hidden {
+                out.push_str(&format!("  > {}\n", clip(m, 280)));
+            }
         }
-        if s.messages.len() > 40 {
-            out.push_str(&format!("  ({} more messages not shown)\n", s.messages.len() - 40));
+        for (m, n) in &s.repeated {
+            out.push_str(&format!("  repeated text, counted as automatic ({} times here): {}\n", n, clip(m, 120)));
         }
     }
     out

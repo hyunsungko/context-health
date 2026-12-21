@@ -3,7 +3,7 @@ $root = $PSScriptRoot
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
 $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
 $target = Join-Path $env:TEMP 'context-health-build'
-$flags = @('-C', 'target-feature=+crt-static',
+$flags = @('-C', 'target-feature=+crt-static', '-C', 'link-arg=/Brepro',
     "--remap-path-prefix=$cargoHome=cargo",
     "--remap-path-prefix=$rustupHome=rustup",
     "--remap-path-prefix=$root=context-health",

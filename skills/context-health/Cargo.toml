@@ -1,12 +1,13 @@
 [package]
 name = "context-health"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Checks the files Claude Code reads (CLAUDE.md, rules, memory, hook settings) for broken references, duplicates and overdue tasks."
 readme = "README.md"
 
 [dependencies]
+globset = "0.4"
 ignore = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

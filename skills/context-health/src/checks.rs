@@ -14,6 +14,7 @@ pub struct Finding {
     pub target: String,
     pub message: String,
     pub counted: bool,
+    pub old: bool,
     pub tool: String,
 }
 
@@ -26,6 +27,10 @@ impl Finding {
 const EXT: &str = "md|mdx|txt|json|jsonl|jsonc|yaml|yml|toml|ini|cfg|conf|env|py|rs|js|mjs|cjs|ts|tsx|jsx|sh|bash|ps1|psm1|bat|cmd|html|htm|css|scss|csv|tsv|sql|go|java|kt|rb|php|c|h|cc|cpp|hpp|cs|swift|xml|lock|pdf|docx|xlsx|pptx|hwp|hwpx|png|jpg|jpeg|gif|svg|ipynb|db|sqlite";
 const SCRIPT_EXT: [&str; 12] = ["py", "sh", "bash", "ps1", "js", "mjs", "cjs", "ts", "exe", "cmd", "bat", "rb"];
 const MIRRORS: [&str; 3] = ["claude.md", "agents.md", "gemini.md"];
+
+const PARTICLES: [&str; 37] = [
+    "에서는", "에서도", "으로는", "까지는", "이라는", "이었다", "입니다", "에서", "에는", "에도", "에만", "으로", "로는", "까지", "부터", "처럼", "보다", "마다", "라는", "였다", "이다", "이며", "이고", "이나", "에", "의", "은", "는", "이", "가", "을", "를", "로", "와", "과", "도", "만",
+];
 
 fn rx(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("pattern"))
@@ -41,14 +46,29 @@ fn import_re() -> &'static Regex {
     rx(&C, r"(?:^|[\s(])@(\S+)")
 }
 
-fn history_re() -> &'static Regex {
+fn gone_re() -> &'static Regex {
     static C: OnceLock<Regex> = OnceLock::new();
-    rx(&C, r"(?i)\b(removed|deleted|renamed|moved|deprecated|legacy|formerly|no longer|used to|replaced|obsolete|archived|written|writes to|creates|created|generates|generated|saved to|saves to)\b|옛|지웠|지운|삭제|옮겼|옮긴|없어졌|없앴|폐기|대체됨|대체했|이관|쓰고|쓴다|만든다|만들고|만들어|생성|저장")
+    rx(&C, r"(?i)\b(removed|deleted|renamed|moved|deprecated|legacy|formerly|no longer|used to|replaced|obsolete|archived)\b|옛|지웠|지운|삭제|옮겼|옮긴|없어졌|없앴|폐기|대체됨|대체했|이관")
+}
+
+fn not_gone_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    rx(&C, r"(?i)\b(?:is|are|was|were|be|been|being)\s+used to\b|\b(?:not|never)\s+(?:be\s+)?(?:removed|deleted|renamed|moved)\b|삭제하지|삭제 금지")
+}
+
+fn later_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    rx(&C, r"(?i)\b(written|writes to|creates|created|generates|generated|saved to|saves to)\b|쓰고|쓴다|만든다|만들고|만들어|생성|저장")
+}
+
+fn block_start_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    rx(&C, r"^\s*(?:[-*+]\s|\d+[.)]\s|#|\||>)")
 }
 
 fn placeholder_re() -> &'static Regex {
     static C: OnceLock<Regex> = OnceLock::new();
-    rx(&C, r"(?i)[*?<>{}\[\]$%|]|yyyy|nnnn|mm-dd|\.\.\.|…|xxx")
+    rx(&C, r"(?i)[*?<>{}\[\]$%|]|yyyy|nnnn|(?-i:\bNNN\b)|mm-dd|\.\.\.|…|xxx")
 }
 
 fn url_re() -> &'static Regex {
@@ -66,9 +86,19 @@ fn ext_re() -> &'static Regex {
     rx(&C, &format!(r"(?i)\.(?:{})$", EXT))
 }
 
-fn abs_re() -> &'static Regex {
+fn abs_start_re() -> &'static Regex {
     static C: OnceLock<Regex> = OnceLock::new();
-    rx(&C, &format!(r#"(?i)(?:^|[\s(])((?:[A-Za-z]:\\|~/)[^\s`"'<>|*?()]+?\.(?:{}))(?:[\s).,;:]|$)"#, EXT))
+    rx(&C, r"(?:^|[^A-Za-z0-9/\\~])((?:[A-Za-z]:|~)[\\/])")
+}
+
+fn ext_end_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    rx(&C, &format!(r"(?i)^[^\s]*?\.(?:{})(?:[^A-Za-z0-9_.\-/\\]|$)", EXT))
+}
+
+fn particle_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    rx(&C, &format!(r"^(?:{})(?:[^\p{{L}}\p{{N}}_]|$)", PARTICLES.join("|")))
 }
 
 fn line_suffix_re() -> &'static Regex {
@@ -81,14 +111,45 @@ fn checkbox_re() -> &'static Regex {
     rx(&C, r"^\s*(?:[-*+]|\d+[.)])\s+\[ \]\s")
 }
 
+fn finished_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    rx(&C, r"^\s*(?:[-*+]|\d+[.)])\s+\[[xX]\]\s")
+}
+
+fn already_done_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    rx(&C, r"^\s*(?:(?:받은|들어온|나온|온|쓴|모은|만든|보낸|낸|읽은|본|찾은|한|된|(?:정리|반영|처리|기록|입력|확인|작성|등록|접수|제출|발생|수집|집계|저장|확정|완료)(?:한|된))\s|(?:[^\s,;.]+\s+){0,2}(?:반영|[^\s,;.]*(?:함|했음|했다|하였음|하였다|됨|됐음|됐다|되었음|되었다|받음|받았음|받았다|넣음|넣었음|넣었다|마침|마쳤음|마쳤다|끝냄|끝냈음|끝냈다|보냄|보냈음|보냈다))(?:[^\p{L}\p{N}_]|$))")
+}
+
+fn still_to_do_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    rx(&C, r"^\s*(?:[^\s,;.]+\s+){0,2}[^\s,;.]*(?:야\s*(?:함|됨)|필요함|요함)")
+}
+
+fn still_due(whole: &str, rest: &str) -> bool {
+    !whole.ends_with("까지") || !already_done_re().is_match(rest) || still_to_do_re().is_match(rest)
+}
+
 fn deadline_re() -> &'static Regex {
     static C: OnceLock<Regex> = OnceLock::new();
     rx(&C, r"(?i)(?:\b(?:due|deadline|by|until|before)\b|\x{1F4C5}|\x{23F3}|까지|마감|기한)\s*:{0,2}\s*(20\d\d)-(\d\d)-(\d\d)\b|\b(20\d\d)-(\d\d)-(\d\d)\s*(?:까지|마감|기한)")
 }
 
+fn short_deadline_re() -> &'static Regex {
+    static C: OnceLock<Regex> = OnceLock::new();
+    rx(&C, r"(?:^|[^\d/.])(?:(20\d\d)[/.년]\s*)?(?:(\d{1,2})/(\d{1,2})|(\d{1,2})월\s*(\d{1,2})일)(?:\s*\([월화수목금토일]\))?(?:\s*\d{1,2}(?::\d\d|시))?\s*(?:까지|마감|기한)|(?:마감|기한)(?:일|은|:|\s)*(?:(20\d\d)[/.년]\s*)?(?:(\d{1,2})/(\d{1,2})|(\d{1,2})월\s*(\d{1,2})일)")
+}
+
 pub fn display(scope: &Scope, p: &Path) -> String {
     if let Ok(r) = p.strip_prefix(&scope.root) {
         return slash(r);
+    }
+    for (up, dir) in scope.root.ancestors().enumerate().skip(1).take_while(|(_, d)| d.parent().is_some() && !crate::scope::same(d, &scope.home)) {
+        if scope.parents.iter().any(|x| x == p) {
+            if let Ok(r) = p.strip_prefix(dir) {
+                return format!("{}{}", "../".repeat(up), slash(r));
+            }
+        }
     }
     if let Some(m) = &scope.memory_dir {
         if let Ok(r) = p.strip_prefix(m) {
@@ -195,7 +256,7 @@ fn judge(scope: &Scope, doc: &Doc, t: &str) -> Verdict {
         return if exists(p) {
             Verdict::Found
         } else {
-            Verdict::Missing(!folder && anchored(scope, p))
+            Verdict::Missing(anchored(scope, p))
         };
     }
     if e.starts_with('/') || e.starts_with('\\') {
@@ -245,7 +306,7 @@ fn path_like(t: &str) -> bool {
     if !colon_ok || placeholder_re().is_match(t) {
         return false;
     }
-    if t.chars().any(char::is_whitespace) && !(drive_re().is_match(t) || t.starts_with("~/")) {
+    if t.chars().any(char::is_whitespace) {
         return false;
     }
     t.ends_with('/') || t.ends_with('\\') || ext_re().is_match(t)
@@ -270,21 +331,217 @@ fn percent_decode(s: &str) -> String {
 }
 
 fn finding(scope: &Scope, doc: &Doc, kind: &'static str, line: usize, target: &str, message: String, counted: bool) -> Finding {
-    Finding { kind, file: display(scope, &doc.path), line, target: target.to_string(), message, counted, tool: labels(&doc.tools) }
+    Finding { kind, file: display(scope, &doc.path), line, target: target.to_string(), message, counted, old: false, tool: labels(&doc.tools) }
+}
+
+enum Abs {
+    Found,
+    Missing(String),
+}
+
+#[derive(Default)]
+struct Dirs {
+    names: HashMap<PathBuf, Vec<String>>,
+}
+
+impl Dirs {
+    fn entries(&mut self, dir: &Path) -> &[String] {
+        self.names.entry(dir.to_path_buf()).or_insert_with(|| {
+            let mut v: Vec<String> = std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
+            v.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
+            v
+        })
+    }
+}
+
+fn starts_with_name<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = text.chars();
+    for n in name.chars() {
+        let c = rest.next()?;
+        if c != n && !c.to_lowercase().eq(n.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(rest.as_str())
+}
+
+fn name_ends(rest: &str, code: bool) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some('.') => !rest[1..].starts_with(|c: char| c.is_alphanumeric()),
+        Some(c) if matches!(c, '_' | '-' | '$' | '%' | '*' | '<' | '{' | '[') => false,
+        Some(c) if c.is_alphanumeric() => !code && particle_re().is_match(rest),
+        Some(_) => true,
+    }
+}
+
+fn nothing_follows(rest: &str, code: bool) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some(c) => c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';' | '」' | '』' | '”' | '’') || !code && particle_re().is_match(rest),
+    }
+}
+
+fn without_particle<'a>(token: &'a str, particle: &str) -> Option<&'a str> {
+    let left = token.strip_suffix(particle)?;
+    let name = left.rsplit(['/', '\\']).next().unwrap_or("");
+    let last = name.chars().last()?;
+    let closed = ('가'..='힣').contains(&last) && (last as u32 - '가' as u32) % 28 != 0;
+    let fits = match particle {
+        "은" | "이" | "을" | "과" => closed || last.is_ascii(),
+        "는" | "가" | "를" | "와" => !closed,
+        _ => true,
+    };
+    (fits && name.chars().count() >= 2).then_some(left)
+}
+
+fn missing_end(rest: &str, code: bool) -> usize {
+    let hard = rest.find(['"', '<', '>', '|', '*', '?', ':', '`', '\n']).unwrap_or(rest.len());
+    let rest = &rest[..hard];
+    if let Some(m) = ext_end_re().find(rest) {
+        let whole = m.as_str();
+        return whole.char_indices().last().filter(|(_, c)| !c.is_ascii_alphanumeric()).map(|(i, _)| i).unwrap_or(whole.len());
+    }
+    if code {
+        let next = abs_start_re().captures(rest).and_then(|c| c.get(1)).map(|m| m.start()).unwrap_or(rest.len());
+        let flag = rest.find(" -").unwrap_or(rest.len());
+        let cut = &rest[..next.min(flag)];
+        let named = cut.match_indices(char::is_whitespace).map(|(i, _)| i).find(|i| ext_re().is_match(&cut[..*i]));
+        return named.unwrap_or(cut.trim_end().len());
+    }
+    let end = rest.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '\'' | '」' | '』' | '”' | '’' | '·' | '→' | '、')).unwrap_or(rest.len());
+    let token = &rest[..end];
+    PARTICLES.iter().find_map(|p| without_particle(token, p)).map(str::len).unwrap_or(end)
+}
+
+fn walk_absolute(scope: &Scope, dirs: &mut Dirs, text: &str, code: bool) -> (Option<Abs>, usize) {
+    let seps = ['/', '\\'];
+    let head = text.find(seps).map(|i| i + 1).unwrap_or(text.len());
+    let mut dir = if text.starts_with('~') { scope.home.clone() } else { PathBuf::from(&text[..head]) };
+    let mut at = head;
+    loop {
+        at += text[at..].len() - text[at..].trim_start_matches(seps).len();
+        let rest = &text[at..];
+        if let Some(up) = [("..", true), (".", false)].iter().find(|(d, _)| rest.strip_prefix(d).map(|r| r.starts_with(seps)).unwrap_or(false)) {
+            if up.1 {
+                dir.pop();
+            }
+            at += up.0.len();
+            continue;
+        }
+        if nothing_follows(rest, code) {
+            return (Some(Abs::Found), at);
+        }
+        let mut next = None;
+        for name in dirs.entries(&dir) {
+            if let Some(tail) = starts_with_name(rest, name) {
+                if tail.starts_with(seps) || name_ends(tail, code) {
+                    next = Some((name.clone(), rest.len() - tail.len()));
+                    break;
+                }
+            }
+        }
+        match next {
+            Some((name, len)) => {
+                dir.push(name);
+                at += len;
+                if !text[at..].starts_with(seps) {
+                    return (Some(Abs::Found), at);
+                }
+            }
+            None => {
+                let end = at + missing_end(rest, code);
+                let stop = text[end..].chars().next();
+                let target = clean_ref(&text[..end]);
+                if matches!(stop, Some('<' | '*' | '?' | '|')) || placeholder_re().is_match(&target) {
+                    return (None, end.max(at));
+                }
+                if exists(Path::new(&expand(scope, &target))) {
+                    return (Some(Abs::Found), end);
+                }
+                return (Some(Abs::Missing(target)), end);
+            }
+        }
+    }
+}
+
+fn missing_absolutes(scope: &Scope, dirs: &mut Dirs, text: &str, code: bool, skip_at: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(m) = abs_start_re().captures_at(text, from).and_then(|c| c.get(1)) {
+        let imported = skip_at && text[..m.start()].ends_with('@');
+        let whole = code && m.start() == 0 && exists(Path::new(&expand(scope, text)));
+        let (found, used) = if whole { (Some(Abs::Found), text.len()) } else { walk_absolute(scope, dirs, &text[m.start()..], code) };
+        if let (Some(Abs::Missing(t)), false) = (found, imported) {
+            out.push(t);
+        }
+        from = (m.start() + used).max(m.end());
+    }
+    out
+}
+
+fn starts_absolute(t: &str) -> bool {
+    drive_re().is_match(t) || t.starts_with("~/") || t.starts_with("~\\")
+}
+
+fn says_gone(line: &str) -> bool {
+    gone_re().is_match(&not_gone_re().replace_all(line, " "))
+}
+
+struct Refs<'a> {
+    scope: &'a Scope,
+    doc: &'a Doc,
+    at: HashMap<(&'static str, String), usize>,
+    out: Vec<Finding>,
+}
+
+impl Refs<'_> {
+    fn add(&mut self, kind: &'static str, line: usize, target: &str, message: String, counted: bool, old: bool) {
+        let mut f = finding(self.scope, self.doc, kind, line, target, message, counted && !old);
+        f.old = old;
+        let key = (kind, target.replace('\\', "/").trim_end_matches('/').to_lowercase());
+        let rank = |f: &Finding| (f.counted, !f.old);
+        match self.at.get(&key) {
+            Some(i) if rank(&self.out[*i]) >= rank(&f) => {}
+            Some(i) => self.out[*i] = f,
+            None => {
+                self.at.insert(key, self.out.len());
+                self.out.push(f);
+            }
+        }
+    }
 }
 
 pub fn references(scope: &Scope) -> Vec<Finding> {
     let mut out = Vec::new();
+    let mut dirs = Dirs::default();
     for doc in &scope.docs {
         let dir = doc.path.parent().map(Path::to_path_buf).unwrap_or_else(|| scope.root.clone());
-        let mut seen: HashSet<(&'static str, String)> = HashSet::new();
-        let lines = scan::lines(&doc.text);
+        let mut refs = Refs { scope, doc, at: HashMap::new(), out: Vec::new() };
+        let lines = scan::all_lines(&doc.text);
         for (i, line) in lines.iter().enumerate() {
-            let before = i.checked_sub(1).map(|j| &lines[j]).filter(|p| p.no + 1 == line.no && !p.raw.trim().is_empty() && !p.raw.trim_end().ends_with(['.', '!', '?', ':', '|']));
-            if history_re().is_match(&line.raw) || before.map(|p| history_re().is_match(&p.raw)).unwrap_or(false) {
+            let named = |t: &str| {
+                let what = if t.ends_with(['/', '\\']) { "folder" } else if ext_re().is_match(t) { "file" } else { "folder or file" };
+                format!("{} named in the text does not exist: {}", what, t)
+            };
+            if line.block {
+                for t in missing_absolutes(scope, &mut dirs, &line.raw, true, false) {
+                    refs.add("path", line.no, &t, named(&t), false, false);
+                }
                 continue;
             }
+            let before = i
+                .checked_sub(1)
+                .map(|j| &lines[j])
+                .filter(|p| !p.block && p.no + 1 == line.no && !p.raw.trim().is_empty() && !p.raw.trim_end().ends_with(['.', '!', '?', ':', '|']) && !block_start_re().is_match(&line.raw));
+            let past = |l: &scan::Line| says_gone(&l.plain) || finished_re().is_match(&l.raw);
+            let old = past(line) || before.map(past).unwrap_or(false);
+            let later = later_re().is_match(&line.plain) || before.map(|p| later_re().is_match(&p.plain)).unwrap_or(false);
+            let mut plain = line.plain.clone();
             for c in link_re().captures_iter(&line.plain) {
+                if let Some(m) = c.get(1) {
+                    plain.replace_range(m.range(), &" ".repeat(m.len()));
+                }
                 let raw = c[1].trim_start_matches('<').trim_end_matches('>');
                 if url_re().is_match(raw) && !drive_re().is_match(raw) || raw.starts_with('#') {
                     continue;
@@ -302,8 +559,8 @@ pub fn references(scope: &Scope) -> Vec<Finding> {
                 } else {
                     (dir.join(&e), true)
                 };
-                if !exists(&p) && seen.insert(("link", t.clone())) {
-                    out.push(finding(scope, doc, "link", line.no, &t, format!("markdown link points to a missing file: {}", t), counted));
+                if !exists(&p) {
+                    refs.add("link", line.no, &t, format!("markdown link points to a missing file: {}", t), counted, old);
                 }
             }
             if doc.imports {
@@ -315,32 +572,30 @@ pub fn references(scope: &Scope) -> Vec<Finding> {
                     }
                     let e = expand(scope, &t);
                     let p = if is_absolute(&e) { PathBuf::from(&e) } else { dir.join(&e) };
-                    if !exists(&p) && seen.insert(("import", t.clone())) {
-                        out.push(finding(scope, doc, "import", line.no, &format!("@{}", t), format!("@import points to a missing file: {}", t), true));
+                    if !exists(&p) {
+                        refs.add("import", line.no, &format!("@{}", t), format!("@import points to a missing file: {}", t), true, false);
                     }
                 }
             }
-            let mut refs: Vec<String> = Vec::new();
+            let mut absolute = missing_absolutes(scope, &mut dirs, &plain, false, doc.imports);
             for s in &line.spans {
+                absolute.extend(missing_absolutes(scope, &mut dirs, s, true, false));
                 let t = clean_ref(s);
-                if path_like(&t) {
-                    refs.push(t);
-                }
-            }
-            for c in abs_re().captures_iter(&line.plain) {
-                refs.push(clean_ref(&c[1]));
-            }
-            for t in refs {
-                if seen.contains(&("path", t.clone())) {
+                if starts_absolute(&t) || !path_like(&t) || later && !old {
                     continue;
                 }
                 if let Verdict::Missing(counted) = judge(scope, doc, &t) {
-                    seen.insert(("path", t.clone()));
-                    let what = if t.ends_with('/') || t.ends_with('\\') { "folder" } else { "file" };
-                    out.push(finding(scope, doc, "path", line.no, &t, format!("{} named in the text does not exist: {}", what, t), counted));
+                    if counted || !old {
+                        refs.add("path", line.no, &t, named(&t), counted, old);
+                    }
                 }
             }
+            for t in absolute {
+                let counted = anchored(scope, Path::new(&expand(scope, &t)));
+                refs.add("path", line.no, &t, named(&t), counted, old);
+            }
         }
+        out.append(&mut refs.out);
     }
     out
 }
@@ -450,7 +705,45 @@ pub fn duplicates(scope: &Scope) -> Vec<Finding> {
     out
 }
 
+const YEAR_TURN_DAYS: i64 = 270;
+
 pub type Day = (i32, u32, u32);
+
+fn day_number(d: Day) -> i64 {
+    let (y, m, day) = (d.0 as i64 - (d.1 <= 2) as i64, d.1 as i64, d.2 as i64);
+    365 * y + y / 4 - y / 100 + y / 400 + (153 * ((m + 9) % 12) + 2) / 5 + day
+}
+
+fn likely_year(month: u32, day: u32, today: Day) -> Day {
+    let away = day_number((today.0, month, day)) - day_number(today);
+    let year = if away < -YEAR_TURN_DAYS {
+        today.0 + 1
+    } else if away > YEAR_TURN_DAYS {
+        today.0 - 1
+    } else {
+        today.0
+    };
+    (year, month, day)
+}
+
+fn deadlines(text: &str, today: Day) -> Vec<Day> {
+    let mut out = Vec::new();
+    let due = |c: &regex::Captures| c.get(0).map(|m| still_due(m.as_str(), &text[m.end()..])).unwrap_or(false);
+    for c in deadline_re().captures_iter(text).filter(|c| due(c)) {
+        let g = |a: usize, b: usize| c.get(a).or_else(|| c.get(b)).and_then(|m| m.as_str().parse::<u32>().ok()).unwrap_or(0);
+        out.push((g(1, 4) as i32, g(2, 5), g(3, 6)));
+    }
+    for c in short_deadline_re().captures_iter(text).filter(|c| due(c)) {
+        let g = |ids: [usize; 4]| ids.iter().find_map(|i| c.get(*i)).and_then(|m| m.as_str().parse::<u32>().ok());
+        let (month, day) = (g([2, 4, 7, 9]).unwrap_or(0), g([3, 5, 8, 10]).unwrap_or(0));
+        out.push(match c.get(1).or_else(|| c.get(6)).and_then(|m| m.as_str().parse().ok()) {
+            Some(year) => (year, month, day),
+            None => likely_year(month, day, today),
+        });
+    }
+    out.retain(|d| (1..=12).contains(&d.1) && (1..=31).contains(&d.2));
+    out
+}
 
 pub fn overdue(scope: &Scope, today: Day) -> Vec<Finding> {
     let mut out = Vec::new();
@@ -462,15 +755,7 @@ pub fn overdue(scope: &Scope, today: Day) -> Vec<Finding> {
             if !checkbox_re().is_match(&line.raw) {
                 continue;
             }
-            let mut latest: Option<Day> = None;
-            for c in deadline_re().captures_iter(&line.plain) {
-                let g = |a: usize, b: usize| c.get(a).or_else(|| c.get(b)).map(|m| m.as_str().parse::<u32>().unwrap_or(0)).unwrap_or(0);
-                let d = (g(1, 4) as i32, g(2, 5), g(3, 6));
-                if (1..=12).contains(&d.1) && (1..=31).contains(&d.2) && latest.map(|x| d > x).unwrap_or(true) {
-                    latest = Some(d);
-                }
-            }
-            if let Some(d) = latest.filter(|d| *d < today) {
+            if let Some(d) = deadlines(&line.plain, today).into_iter().max().filter(|d| *d < today) {
                 let s = format!("{:04}-{:02}-{:02}", d.0, d.1, d.2);
                 out.push(finding(scope, doc, "overdue", line.no, &s, format!("open task is past its due date {}", s), true));
             }
@@ -587,7 +872,7 @@ pub fn hooks(scope: &Scope) -> (Vec<Finding>, usize) {
         let v = match parse(&st.path, st.toml) {
             Ok(v) => v,
             Err((line, message)) => {
-                out.push(Finding { kind: "settings", file, line, target: String::new(), message, counted: true, tool });
+                out.push(Finding { kind: "settings", file, line, target: String::new(), message, counted: true, old: false, tool });
                 continue;
             }
         };
@@ -612,6 +897,7 @@ pub fn hooks(scope: &Scope) -> (Vec<Finding>, usize) {
                         target: w.clone(),
                         message: format!("{} hook runs a file that does not exist: {}", event, w),
                         counted,
+                        old: false,
                         tool: tool.clone(),
                     });
                 }
@@ -620,6 +906,9 @@ pub fn hooks(scope: &Scope) -> (Vec<Finding>, usize) {
     }
     (out, checked)
 }
+
+pub const MEMORY_CHARS: usize = 25_000;
+pub const MEMORY_LINES: usize = 200;
 
 const TRIGGERS: [&str; 4] = ["always_on", "model_decision", "glob", "manual"];
 
@@ -643,10 +932,25 @@ pub fn formats(scope: &Scope) -> Vec<Finding> {
                 }
             };
             if let Some(m) = problem {
-                out.push(Finding { kind: "format", file: display(scope, &doc.path), line: 1, target: "frontmatter".into(), message: m, counted: true, tool: Tool::Antigravity.label().into() });
+                out.push(Finding { kind: "format", file: display(scope, &doc.path), line: 1, target: "frontmatter".into(), message: m, counted: true, old: false, tool: Tool::Antigravity.label().into() });
             }
         }
         let bytes = doc.text.len();
+        if doc.group == Group::Memory && doc.start {
+            let (chars, lines) = (doc.text.chars().count(), doc.text.lines().count());
+            if chars > MEMORY_CHARS || lines > MEMORY_LINES {
+                out.push(Finding {
+                    kind: "size",
+                    file: display(scope, &doc.path),
+                    line: 0,
+                    target: "memory".into(),
+                    message: format!("{} characters in {} lines; Claude Code reads only the first {} lines or about {} characters of MEMORY.md, so the rest is cut off", chars, lines, MEMORY_LINES, MEMORY_CHARS),
+                    counted: true,
+                    old: false,
+                    tool: Tool::Claude.label().into(),
+                });
+            }
+        }
         if doc.tools.contains(&Tool::Codex) && doc.instruction && bytes > scope.codex_limit {
             out.push(Finding {
                 kind: "size",
@@ -655,6 +959,7 @@ pub fn formats(scope: &Scope) -> Vec<Finding> {
                 target: "codex".into(),
                 message: format!("{} bytes; Codex reads at most {} bytes of instruction files (project_doc_max_bytes)", bytes, scope.codex_limit),
                 counted: true,
+                old: false,
                 tool: Tool::Codex.label().into(),
             });
         }
@@ -666,6 +971,7 @@ pub fn formats(scope: &Scope) -> Vec<Finding> {
                 target: "antigravity".into(),
                 message: format!("{} bytes; Antigravity reads at most 24000 bytes of a rule file", bytes),
                 counted: true,
+                old: false,
                 tool: Tool::Antigravity.label().into(),
             });
         }
