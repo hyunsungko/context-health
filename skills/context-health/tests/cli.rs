@@ -1046,3 +1046,35 @@ fn claude_reads_agents_md_when_there_is_no_claude_md() {
     put(&f.claude.join("settings.json"), r#"{"pluginConfigs":{"cc-plugin-agents-md@builtin":{"options":{"instructionFiles":"claude-md-and-agents-md"}}}}"#);
     assert!(text().contains("start   [Claude Code] AGENTS.md"));
 }
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetShortPathNameW(long: *const u16, short: *mut u16, size: u32) -> u32;
+}
+
+fn short_name(p: &Path) -> Option<String> {
+    let long: Vec<u16> = p.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let n = unsafe { GetShortPathNameW(long.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let short = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    let last = Path::new(&short).file_name()?.to_string_lossy().to_string();
+    last.contains('~').then_some(short)
+}
+
+#[test]
+fn short_windows_names_are_found() {
+    let f = fx();
+    let long = f.root.join("sample folder with a long name");
+    put(&long.join("My Docs").join("real.md"), "x");
+    let Some(b) = short_name(&long) else {
+        eprintln!("skipped: this disk makes no short names");
+        return;
+    };
+    put(
+        &f.root.join("CLAUDE.md"),
+        &format!("Read `{b}\\My Docs\\real.md` first.\n\nPlain {b}\\My Docs is here.\n\n자리는 {b}에 있다.\n\nRun `{b}\\My Docs\\real.md --now`.\n\nGone `{b}\\My Docs\\none.md`.\n\nPlain {b}\\nodir too.\n"),
+    );
+    let v = run(&f, &["--tool", "claude"]);
+    assert_eq!(targets(&v, "findings", "path"), vec![format!("{b}\\My Docs\\none.md"), format!("{b}\\nodir")]);
+    assert!(targets(&v, "unclear", "path").is_empty(), "{}", v["unclear"]);
+}

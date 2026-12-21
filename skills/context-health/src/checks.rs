@@ -414,6 +414,16 @@ fn missing_end(rest: &str, code: bool) -> usize {
     PARTICLES.iter().find_map(|p| without_particle(token, p)).map(str::len).unwrap_or(end)
 }
 
+fn on_disk(dir: &Path, rest: &str, code: bool) -> Option<(String, usize)> {
+    let to_sep = rest.find(['/', '\\']).unwrap_or(rest.len());
+    let part = &rest[..to_sep];
+    let word = part.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '"' | '\'')).unwrap_or(part.len());
+    [part.len(), word, missing_end(part, code)].into_iter().find(|n| {
+        let name = &part[..*n];
+        !name.trim().is_empty() && !name.contains([':', '*', '?']) && !name.ends_with(['.', ' ']) && dir.join(name).exists()
+    }).map(|n| (part[..n].to_string(), n))
+}
+
 fn walk_absolute(scope: &Scope, dirs: &mut Dirs, text: &str, code: bool) -> (Option<Abs>, usize) {
     let seps = ['/', '\\'];
     let head = text.find(seps).map(|i| i + 1).unwrap_or(text.len());
@@ -441,6 +451,7 @@ fn walk_absolute(scope: &Scope, dirs: &mut Dirs, text: &str, code: bool) -> (Opt
                 }
             }
         }
+        let next = next.or_else(|| on_disk(&dir, rest, code));
         match next {
             Some((name, len)) => {
                 dir.push(name);
